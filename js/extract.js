@@ -900,9 +900,9 @@ Line.prototype.rect = function () {
 /**
  * 解析过程中的作用域帧：
  * kind:
- *   'q'      -- q...Q 图形状态作用域，保存/恢复裁剪区域与线宽等状态
- *   'BDC'    -- /P <<...>> BDC...EMC 标记内容块，block 保存解析结果
- *   'ignore' -- BMC...EMC(/Artifact 等)被整体忽略的构件
+ *   'q'        -- q...Q 图形状态作用域，保存/恢复裁剪区域与线宽等状态
+ *   'BDC'      -- /P <<...>> BDC...EMC 标记内容块，block 保存解析结果
+ *   'Artifact' -- BMC...EMC 构件(如 /Artifact)，block(Artifact 对象)保存其中的文本
  * q/Q 帧放入图形状态栈，BDC/BMC 帧放入标记内容栈，两类栈相互独立，
  * 以支持 q...BDC...Q...EMC 这样的交错结构。
  */
@@ -967,12 +967,19 @@ MarkedContentBlock.prototype.toString = function () {
   );
 };
 
+/** 代表一个 /Artifact BMC...EMC 构件块，仅存储其中的文本内容，
+ *  块内的图形指令与普通图形一样存入 ContentParser 的 rects 与 lines */
+function Artifact() {
+  this.items = [];
+}
+
 /**
  * 页面内容流解析器：遍历整个内容流一次，提取绘制指令与标记内容块。
  * 解析结果保存在：
  * - rects: 使用 f* 填充的矩形列表（将计算出指令中裁剪后的结果）
  * - lines: 使用 m l S 画出的线列表（保存时附带当时的裁剪区域）
  * - markedBlocks: /P <<...>> BDC...EMC 标记内容块列表
+ * - artifacts: /Artifact BMC...EMC 构件块列表，存储其中的文本
  */
 function ContentParser(data) {
   // data: 已解压的 latin1 字符串
@@ -993,6 +1000,7 @@ ContentParser.prototype.parse = function () {
   this.rects = [];
   this.lines = [];
   this.markedBlocks = [];
+  this.artifacts = [];
 
   // q/Q 与 BDC/EMC 各自成对、可以互相交错（如 q...BDC...Q...EMC），
   // 因此分别使用图形状态栈与标记内容栈进行管理
@@ -1016,6 +1024,7 @@ ContentParser.prototype.parse = function () {
   // BT 时重置为 null（文本矩阵为单位矩阵），因此 Tm 只在当前 BT...ET 内有效
   this._textStack = [];
   this._activeMcBlock = null;
+  this._activeArtifact = null;
 
   var operands = [];
   while (this.pos < this.data.length) {
@@ -1085,16 +1094,6 @@ ContentParser.prototype.readTextArray = function () {
   return elements;
 };
 
-/** 当前是否位于被忽略的构件（如 /Artifact BMC...EMC）内部 */
-ContentParser.prototype._ignoring = function () {
-  for (var i = 0; i < this._mcStack.length; i++) {
-    if (this._mcStack[i].kind === "ignore") {
-      return true;
-    }
-  }
-  return false;
-};
-
 /** 返回仍在解析中的最内层 BDC 标记内容块，没有则返回 null */
 ContentParser.prototype._nearestMcBlock = function () {
   for (var i = this._mcStack.length - 1; i >= 0; i--) {
@@ -1106,14 +1105,32 @@ ContentParser.prototype._nearestMcBlock = function () {
   return null;
 };
 
+/** 返回仍在解析中的最内层 Artifact 构件块，没有则返回 null */
+ContentParser.prototype._nearestArtifact = function () {
+  for (var i = this._mcStack.length - 1; i >= 0; i--) {
+    var frame = this._mcStack[i];
+    if (frame.kind === "Artifact" && frame.block !== null) {
+      return frame.block;
+    }
+  }
+  return null;
+};
+
+/** 返回当前文本指令应写入的 TextItem 列表：
+ *  位于 Artifact 构件块内部时为该 Artifact 的 items，
+ *  否则为最内层标记内容块的 textItems */
+ContentParser.prototype._currentItems = function () {
+  if (this._activeArtifact !== null) {
+    return this._activeArtifact.items;
+  }
+  var block = this._activeMcBlock;
+  assert(block !== null && block !== undefined, "TJ outside marked content block");
+  return block.textItems;
+};
+
 /** 执行内容流运算符，操作数已按出现顺序压入 operands 栈 */
 ContentParser.prototype._execute = function (op, operands) {
-  var ignoring = this._ignoring();
-
   if (op === "q") {
-    if (ignoring) {
-      return;
-    }
     this._gsStack.push(
       makeScope("q", {
         clip: this._clip,
@@ -1126,9 +1143,6 @@ ContentParser.prototype._execute = function (op, operands) {
       }),
     );
   } else if (op === "Q") {
-    if (ignoring) {
-      return;
-    }
     var frame = this._gsStack.pop();
     assert(frame !== undefined && frame.kind === "q");
     this._clip = frame.clip;
@@ -1139,46 +1153,39 @@ ContentParser.prototype._execute = function (op, operands) {
     this._strokeColor = frame.strokeColor;
     this._font = frame.font;
   } else if (op === "BMC") {
-    operands.pop(); // /Artifact 等构件名称, 忽略
-    this._mcStack.push(makeScope("ignore"));
+    operands.pop(); // /Artifact 等构件名称, 不作存储
+    var artifact = new Artifact();
+    this._activeArtifact = artifact;
+    this._mcStack.push(makeScope("Artifact", { block: artifact }));
   } else if (op === "BDC") {
     var props = operands.pop();
     var name = operands.pop();
     assert(name === "P" || name === "Span", "BDC name must be 'P' or 'Span'");
-    var block = null;
-    if (!this._ignoring()) {
-      block = new MarkedContentBlock(name, props["MCID"]);
-      this._activeMcBlock = block;
-    }
+    var block = new MarkedContentBlock(name, props["MCID"]);
+    this._activeMcBlock = block;
     this._mcStack.push(makeScope("BDC", { block: block }));
   } else if (op === "EMC") {
     var frame2 = this._mcStack.pop();
     assert(
       frame2 !== undefined &&
-        (frame2.kind === "BDC" || frame2.kind === "ignore"),
+        (frame2.kind === "BDC" || frame2.kind === "Artifact"),
     );
     if (frame2.kind === "BDC" && frame2.block !== null) {
       this.markedBlocks.push(frame2.block);
+    } else if (frame2.kind === "Artifact" && frame2.block !== null) {
+      this.artifacts.push(frame2.block);
     }
     this._activeMcBlock = this._nearestMcBlock();
+    this._activeArtifact = this._nearestArtifact();
   } else if (op === "BT") {
-    if (ignoring) {
-      return;
-    }
     // 新文本对象: 文本矩阵/文本行矩阵重置为单位矩阵
     this._textStack.push(null);
   } else if (op === "ET") {
-    if (ignoring) {
-      return;
-    }
     assert(this._textStack.length > 0);
     this._textStack.pop();
   } else if (op === "Tf") {
     var size = operands.pop();
     var font = operands.pop();
-    if (ignoring) {
-      return;
-    }
     this._font = font;
   } else if (op === "Tm") {
     var f = operands.pop();
@@ -1191,28 +1198,17 @@ ContentParser.prototype._execute = function (op, operands) {
       a === 1 && b === 0 && c === 0 && d === 1,
       "Tm matrix must be identity (translation only)",
     );
-    if (ignoring) {
-      return;
-    }
     assert(this._textStack.length > 0);
     this._textStack[this._textStack.length - 1] = [e, f];
   } else if (op === "TJ") {
     var elements = operands.pop();
-    if (ignoring) {
-      return;
-    }
-
     assert(this._textStack.length > 0);
     var baseline = this._textStack[this._textStack.length - 1];
     assert(baseline !== null && baseline !== undefined, "TJ without Tm");
     var x = baseline[0];
     var y = baseline[1];
 
-    var block = this._activeMcBlock;
-    assert(
-      block !== null && block !== undefined,
-      "TJ outside marked content block",
-    );
+    var items = this._currentItems();
 
     // 连续同源段将合并为一个 TextItem
     var groups = []; // 单个元素为 [source, [content, ...]]
@@ -1235,7 +1231,7 @@ ContentParser.prototype._execute = function (op, operands) {
     // 翻译成对应的 TextItem 类
     for (var gi = 0; gi < groups.length; gi++) {
       var group = groups[gi];
-      block.textItems.push(
+      items.push(
         new TextItem(
           this._font,
           x,
@@ -1249,20 +1245,12 @@ ContentParser.prototype._execute = function (op, operands) {
     }
   } else if (op === "Tj") {
     var tjOperand = operands.pop();
-    if (ignoring) {
-      return;
-    }
     assert(this._textStack.length > 0);
     var baseline2 = this._textStack[this._textStack.length - 1];
     assert(baseline2 !== null && baseline2 !== undefined, "Tj without Tm");
     var x2 = baseline2[0];
     var y2 = baseline2[1];
-    var block2 = this._activeMcBlock;
-    assert(
-      block2 !== null && block2 !== undefined,
-      "Tj outside marked content block",
-    );
-    block2.textItems.push(
+    this._currentItems().push(
       new TextItem(
         this._font,
         x2,
@@ -1282,13 +1270,8 @@ ContentParser.prototype._execute = function (op, operands) {
     var width = operands.pop();
     var ry = operands.pop();
     var rx = operands.pop();
-    if (!ignoring) {
-      this._pendingRect = new Rect(rx, ry, width, height);
-    }
+    this._pendingRect = new Rect(rx, ry, width, height);
   } else if (op === "W*") {
-    if (ignoring) {
-      return;
-    }
     assert(this._pendingRect !== null, "W* without re");
     var clip = this._pendingRect;
     if (this._clip === null) {
@@ -1305,14 +1288,9 @@ ContentParser.prototype._execute = function (op, operands) {
     }
     this._pendingRect = null;
   } else if (op === "n") {
-    if (!ignoring) {
-      this._pendingRect = null;
-      this._pendingLine = null;
-    }
+    this._pendingRect = null;
+    this._pendingLine = null;
   } else if (op === "f*") {
-    if (ignoring) {
-      return;
-    }
     assert(this._pendingRect !== null, "f* without re");
     var pending = this._pendingRect;
     var rect = new Rect(
@@ -1328,72 +1306,51 @@ ContentParser.prototype._execute = function (op, operands) {
   } else if (op === "m") {
     var my = operands.pop();
     var mx = operands.pop();
-    if (!ignoring) {
-      this._pendingLineStart = [mx, my];
-      this._pendingLine = null;
-    }
+    this._pendingLineStart = [mx, my];
+    this._pendingLine = null;
   } else if (op === "l") {
     var ly2 = operands.pop();
     var lx2 = operands.pop();
-    if (!ignoring) {
-      assert(this._pendingLineStart !== null, "l without m");
-      var x1 = this._pendingLineStart[0];
-      var y1 = this._pendingLineStart[1];
-      this._pendingLine = new Line(x1, y1, lx2, ly2, {
-        width: this._lineWidth,
-        capStyle: this._capStyle,
-        joinStyle: this._joinStyle,
-        clip: this._clip,
-        strokeColor: this._strokeColor,
-      });
-      this._pendingLineStart = null;
-    }
+    assert(this._pendingLineStart !== null, "l without m");
+    var x1 = this._pendingLineStart[0];
+    var y1 = this._pendingLineStart[1];
+    this._pendingLine = new Line(x1, y1, lx2, ly2, {
+      width: this._lineWidth,
+      capStyle: this._capStyle,
+      joinStyle: this._joinStyle,
+      clip: this._clip,
+      strokeColor: this._strokeColor,
+    });
+    this._pendingLineStart = null;
   } else if (op === "S") {
-    if (ignoring) {
-      return;
-    }
     assert(this._pendingLine !== null, "S without l");
     this.lines.push(this._pendingLine);
     this._pendingLine = null;
   } else if (op === "w") {
     var value = operands.pop();
-    if (!ignoring) {
-      this._lineWidth = value;
-    }
+    this._lineWidth = value;
   } else if (op === "J") {
     var value2 = operands.pop();
-    if (!ignoring) {
-      this._capStyle = value2;
-    }
+    this._capStyle = value2;
   } else if (op === "j") {
     var value3 = operands.pop();
-    if (!ignoring) {
-      this._joinStyle = value3;
-    }
+    this._joinStyle = value3;
   } else if (op === "g") {
     var value4 = operands.pop();
-    if (!ignoring) {
-      this._fillColor = value4;
-    }
+    this._fillColor = value4;
   } else if (op === "G") {
     var value5 = operands.pop();
-    if (!ignoring) {
-      this._strokeColor = value5;
-    }
+    this._strokeColor = value5;
   } else if (op === "rg") {
     var blue = operands.pop();
     var green = operands.pop();
     var red = operands.pop();
-    if (!ignoring) {
-      this._fillColor = [red, green, blue];
-    }
+    this._fillColor = [red, green, blue];
   } else if (op === "RG") {
     var blue2 = operands.pop();
     var green2 = operands.pop();
     var red2 = operands.pop();
-    if (!ignoring) {
-      this._strokeColor = [red2, green2, blue2];
-    }
+    this._strokeColor = [red2, green2, blue2];
   } else {
     // 未出现的其它指令按设计原则无需处理, 直接忽略
     // 注意: 与 Python 版一致, 此处不弹出操作数——未知指令的操作数
@@ -2294,10 +2251,12 @@ function resolveData(pathOrBytes) {
 
 /** 异步初始化：解析 xref、catalog、metadata、pages（含各级流解压） */
 PDFTableExtractor.prototype._initAsync = async function () {
-  this._xref = await this._getXref(); // 内部会设置 this._xrefObj
+  this._xref = await this._getXref(); // 内部会设置 this._xrefObj 与 this._trailerDict
 
-  this._catalogObj = await this._getObj(this._xrefObj.dict["Root"], "PDFObj");
-  this._metadataObj = await this._getObj(this._xrefObj.dict["Info"], "PDFObj");
+  // 混合式 Xref 的 Root/Info 在 XRefObj 的字典中, 传统 xref 表则位于 trailer 字典
+  var trailer = this._xrefObj !== null ? this._xrefObj.dict : this._trailerDict;
+  this._catalogObj = await this._getObj(trailer["Root"], "PDFObj");
+  this._metadataObj = await this._getObj(trailer["Info"], "PDFObj");
 
   this.metadata = this._getMetadata();
 
@@ -2333,22 +2292,56 @@ PDFTableExtractor.prototype._getXref = async function () {
   assert(keyword1 === "xref", "expected 'xref'");
   this._parser.skipWhitespace();
 
-  this._parser.readNumber(); // 子区段起始对象号
+  var startObjId = this._parser.readNumber(); // 子区段起始对象号
   this._parser.skipWhitespace();
-  this._parser.readNumber(); // 子区段对象数量
+  var entryCount = this._parser.readNumber(); // 子区段对象数量
   this._parser.skipWhitespace();
 
-  var keyword2 = this._parser.readName();
+  // 条目数为 0: 混合式 Xref, 实际条目位于 trailer 的 /XRefStm 指向的压缩流
+  if (entryCount === 0) {
+    this._xrefObj = null;
+    var keyword2 = this._parser.readName();
+    this._parser.skipWhitespace();
+    assert(keyword2 === "trailer", "expected 'trailer'");
+
+    var trailerDict = this._parser.parseDict();
+    this._trailerDict = trailerDict;
+
+    var start = trailerDict["XRefStm"];
+    var end = this.data.indexOf("endobj", start) + 6;
+    this._xrefObj = await XRefObj.create(this.data.substring(start, end));
+
+    return this._xrefObj.getXref();
+  }
+
+  // 条目数大于 0: 传统未压缩 xref 表, 从 startObjId 起共 entryCount 条条目
+  this._xrefObj = null;
+  var xref = new Map();
+  for (var k = 0; k < entryCount; k++) {
+    this._parser.skipWhitespace();
+    var offset = this._parser.readNumber();
+    this._parser.skipWhitespace();
+    var genNumber = this._parser.readNumber();
+    this._parser.skipWhitespace();
+    var entryType = this._parser.readName();
+    if (entryType === "n") {
+      xref.set(startObjId + k, [1, offset, genNumber]);
+    } else if (entryType === "f") {
+      // f: 空闲条目, 与压缩流中的 type 0 一样直接忽略
+    } else {
+      throw new Error("unsupported xref entry type: " + entryType);
+    }
+  }
+
   this._parser.skipWhitespace();
-  assert(keyword2 === "trailer", "expected 'trailer'");
+  var keyword3 = this._parser.readName();
+  this._parser.skipWhitespace();
+  assert(keyword3 === "trailer", "expected 'trailer'");
 
-  var trailerDict = this._parser.parseDict();
+  var trailerDict2 = this._parser.parseDict();
+  this._trailerDict = trailerDict2;
 
-  var start = trailerDict["XRefStm"];
-  var end = this.data.indexOf("endobj", start) + 6;
-  this._xrefObj = await XRefObj.create(this.data.substring(start, end));
-
-  return this._xrefObj.getXref();
+  return xref;
 };
 
 /**

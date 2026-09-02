@@ -461,11 +461,13 @@ class ContentParser(DictParser):
         - self.rects: 使用 f* 填充的矩形列表, 将计算出指令中裁剪后的结果
         - self.lines: 使用 m l S 画出的线列表(保存时附带当时的裁剪区域)
         - self.marked_blocks: /P <<...>> BDC...EMC 标记内容块列表
+        - self.artifacts: /Artifact BMC...EMC 构件块列表, 存储其中的文本
         """
         self.pos = 0
         self.rects: list[Rect] = []
         self.lines: list[Line] = []
         self.marked_blocks: list[MarkedContentBlock] = []
+        self.artifacts: list[Artifact] = []
 
         # q/Q 与 BDC/EMC 各自成对、可以互相交错(如 q...BDC...Q...EMC),
         # 因此分别使用图形状态栈与标记内容栈进行管理
@@ -489,6 +491,7 @@ class ContentParser(DictParser):
         # BT 时重置为 None(文本矩阵为单位矩阵), 因此 Tm 只在当前 BT...ET 内有效
         self._text_stack: list[tuple[float, float] | None] = []
         self._active_mc_block: MarkedContentBlock | None = None
+        self._active_artifact: Artifact | None = None
 
         operands = []
         while self.pos < len(self.data):
@@ -548,10 +551,6 @@ class ContentParser(DictParser):
                 raise ValueError(f"Unexpected byte {chr(ch)!r} in TJ array at pos={self.pos}")
         return elements
 
-    def _ignoring(self) -> bool:
-        """当前是否位于被忽略的构件(如 /Artifact BMC...EMC)内部"""
-        return any(frame.kind == 'ignore' for frame in self._mc_stack)
-
     def _nearest_mc_block(self) -> MarkedContentBlock | None:
         """返回仍在解析中的最内层 BDC 标记内容块, 没有则返回 None"""
         for frame in reversed(self._mc_stack):
@@ -559,13 +558,26 @@ class ContentParser(DictParser):
                 return frame.block
         return None
 
+    def _nearest_artifact(self) -> Artifact | None:
+        """返回仍在解析中的最内层 Artifact 构件块, 没有则返回 None"""
+        for frame in reversed(self._mc_stack):
+            if frame.kind == 'Artifact' and frame.block is not None:
+                return frame.block
+        return None
+
+    def _current_items(self) -> list[TextItem]:
+        """返回当前文本指令应写入的 TextItem 列表:
+        位于 Artifact 构件块内部时为该 Artifact 的 items,
+        否则为最内层标记内容块的 text_items"""
+        if self._active_artifact is not None:
+            return self._active_artifact.items
+        block = self._active_mc_block
+        assert block is not None
+        return block.text_items
+
     def _execute(self, op: bytes, operands: list):
         """执行内容流运算符, 操作数已按出现顺序压入 operands 栈"""
-        ignoring = self._ignoring()
-
         if op == b'q':
-            if ignoring:
-                return
             self._gs_stack.append(_Scope('q', clip=self._clip,
                                          line_width=self._line_width,
                                          cap_style=self._cap_style,
@@ -574,8 +586,6 @@ class ContentParser(DictParser):
                                          stroke_color=self._stroke_color,
                                          font=self._font))
         elif op == b'Q':
-            if ignoring:
-                return
             frame = self._gs_stack.pop()
             assert frame.kind == 'q'
             self._clip = frame.clip
@@ -587,45 +597,42 @@ class ContentParser(DictParser):
             self._font = frame.font
 
         elif op == b'BMC':
-            operands.pop()      # /Artifact 等构件名称, 忽略
-            self._mc_stack.append(_Scope('ignore'))
+            operands.pop()      # /Artifact 等构件名称, 不作存储
+            artifact = Artifact()
+            self._active_artifact = artifact
+            self._mc_stack.append(_Scope('Artifact', block=artifact))
 
         elif op == b'BDC':
             props = operands.pop()
             name = operands.pop()
             assert name in (b'P',b'Span')
-            block = None
-            if not self._ignoring():
-                block = MarkedContentBlock(mark_type=name, mcid=props.get(b'MCID'))
-                self._active_mc_block = block
+            block = MarkedContentBlock(mark_type=name, mcid=props.get(b'MCID'))
+            self._active_mc_block = block
             self._mc_stack.append(_Scope('BDC', block=block))
 
         elif op == b'EMC':
             frame = self._mc_stack.pop()
-            assert frame.kind in ('BDC', 'ignore')
+            assert frame.kind in ('BDC', 'Artifact')
             if frame.kind == 'BDC' and frame.block is not None:
                 self.marked_blocks.append(frame.block)
+            elif frame.kind == 'Artifact' and frame.block is not None:
+                self.artifacts.append(frame.block)
             self._active_mc_block = self._nearest_mc_block()
+            self._active_artifact = self._nearest_artifact()
 
         elif op == b'BT':
-            if ignoring:
-                return
             block = self._active_mc_block
 
             # 新文本对象: 文本矩阵/文本行矩阵重置为单位矩阵
             self._text_stack.append(None)
 
         elif op == b'ET':
-            if ignoring:
-                return
             assert self._text_stack
             self._text_stack.pop()
 
         elif op == b'Tf':
             size = operands.pop()
             font = operands.pop()
-            if ignoring:
-                return
             self._font = font
 
         elif op == b'Tm':
@@ -636,23 +643,17 @@ class ContentParser(DictParser):
             b_ = operands.pop()
             a_ = operands.pop()
             assert (a_, b_, c_, d_) == (1, 0, 0, 1)
-            if ignoring:
-                return
             assert self._text_stack
             self._text_stack[-1] = (e_, f_)
 
         elif op == b'TJ':
             elements = operands.pop()
-            if ignoring:
-                return
-            
             assert self._text_stack
             baseline = self._text_stack[-1]
             assert baseline is not None
             x, y = baseline
 
-            block = self._active_mc_block
-            assert block is not None
+            items = self._current_items()
 
             # 连续同源段将合并为一个 TextItem
             groups: list[tuple[bytes, list[bytes]]] = []
@@ -672,22 +673,18 @@ class ContentParser(DictParser):
 
             # 翻译成对应的 TextItem 类
             for source, parts in groups:
-                block.text_items.append(TextItem(self._font, x, y,
-                                                 b''.join(parts), parts, source, 
-                                                 self._clip))
+                items.append(TextItem(self._font, x, y,
+                                      b''.join(parts), parts, source, 
+                                      self._clip))
 
         elif op == b'Tj':
             data, source = operands.pop()
-            if ignoring:
-                return
             assert self._text_stack
             baseline = self._text_stack[-1]
             assert baseline is not None
             x, y = baseline
-            block = self._active_mc_block
-            assert block is not None
-            block.text_items.append(TextItem(self._font, x, y, data, [data], source, 
-                                             self._clip))
+            self._current_items().append(TextItem(self._font, x, y, data, [data], source,
+                                                  self._clip))
 
         elif op == b'Tc':
             operands.pop()
@@ -699,12 +696,9 @@ class ContentParser(DictParser):
             width = operands.pop()
             y = operands.pop()
             x = operands.pop()
-            if not ignoring:
-                self._pending_rect = Rect(x, y, width, height)
+            self._pending_rect = Rect(x, y, width, height)
 
         elif op == b'W*':
-            if ignoring:
-                return
             assert self._pending_rect is not None
             clip = self._pending_rect
             if self._clip is None:
@@ -717,13 +711,10 @@ class ContentParser(DictParser):
             self._pending_rect = None
 
         elif op == b'n':
-            if not ignoring:
-                self._pending_rect = None
-                self._pending_line = None
+            self._pending_rect = None
+            self._pending_line = None
 
         elif op == b'f*':
-            if ignoring:
-                return
             assert self._pending_rect is not None
             pending = self._pending_rect
             rect = Rect(pending.x1, pending.y1,
@@ -735,27 +726,23 @@ class ContentParser(DictParser):
         elif op == b'm':
             y = operands.pop()
             x = operands.pop()
-            if not ignoring:
-                self._pending_line_start = (x, y)
-                self._pending_line = None
+            self._pending_line_start = (x, y)
+            self._pending_line = None
 
         elif op == b'l':
             y2 = operands.pop()
             x2 = operands.pop()
-            if not ignoring:
-                assert self._pending_line_start is not None
-                x1, y1 = self._pending_line_start
-                self._pending_line = Line((x1, y1), (x2, y2),
-                                          width=self._line_width,
-                                          cap_style=self._cap_style,
-                                          join_style=self._join_style,
-                                          clip=self._clip,
-                                          stroke_color=self._stroke_color)
-                self._pending_line_start = None
+            assert self._pending_line_start is not None
+            x1, y1 = self._pending_line_start
+            self._pending_line = Line((x1, y1), (x2, y2),
+                                      width=self._line_width,
+                                      cap_style=self._cap_style,
+                                      join_style=self._join_style,
+                                      clip=self._clip,
+                                      stroke_color=self._stroke_color)
+            self._pending_line_start = None
 
         elif op == b'S':
-            if ignoring:
-                return
             assert self._pending_line is not None
             line = self._pending_line
             self.lines.append(line)
@@ -763,36 +750,29 @@ class ContentParser(DictParser):
 
         elif op == b'w':
             value = operands.pop()
-            if not ignoring:
-                self._line_width = value
+            self._line_width = value
         elif op == b'J':
             value = operands.pop()
-            if not ignoring:
-                self._cap_style = value
+            self._cap_style = value
         elif op == b'j':
             value = operands.pop()
-            if not ignoring:
-                self._join_style = value
+            self._join_style = value
         elif op == b'g':
             value = operands.pop()
-            if not ignoring:
-                self._fill_color = value
+            self._fill_color = value
         elif op == b'G':
             value = operands.pop()
-            if not ignoring:
-                self._stroke_color = value
+            self._stroke_color = value
         elif op == b'rg':
             blue = operands.pop()
             green = operands.pop()
             red = operands.pop()
-            if not ignoring:
-                self._fill_color = (red, green, blue)
+            self._fill_color = (red, green, blue)
         elif op == b'RG':
             blue = operands.pop()
             green = operands.pop()
             red = operands.pop()
-            if not ignoring:
-                self._stroke_color = (red, green, blue)
+            self._stroke_color = (red, green, blue)
 
         else:
             # 未出现的其它指令按设计原则无需处理, 直接忽略
@@ -910,9 +890,9 @@ class _Scope:
     """解析过程中的作用域帧
 
     kind:
-        'q'      -- q...Q 图形状态作用域, 保存/恢复裁剪区域与线宽等状态
-        'BDC'    -- /P <<...>> BDC...EMC 标记内容块, block 保存解析结果
-        'ignore' -- BMC...EMC(/Artifact 等)被整体忽略的构件
+        'q'        -- q...Q 图形状态作用域, 保存/恢复裁剪区域与线宽等状态
+        'BDC'      -- /P <<...>> BDC...EMC 标记内容块, block 保存解析结果
+        'Artifact' -- BMC...EMC 构件(如 /Artifact), block(Artifact 对象)保存其中的文本
 
     q/Q 帧放入图形状态栈, BDC/BMC 帧放入标记内容栈, 两类栈相互独立,
     以支持 q...BDC...Q...EMC 这样的交错结构。
@@ -974,6 +954,12 @@ class MarkedContentBlock:
 
     def __repr__(self):
         return f'MarkedContentBlock: mcid={self.mcid},type={self.mark_type}, text_items={self.text_items}'
+
+class Artifact:
+    """代表一个 /Artifact BMC...EMC 构件块, 仅存储其中的文本内容,
+    块内的图形指令与普通图形一样存入 ContentParser 的 rects 与 lines"""
+    def __init__(self):
+        self.items: list[TextItem] = []
 
 # =======================  pdf 对象类  =======================
 
@@ -1462,12 +1448,12 @@ class PDFTableExtractor:
         self._parser = DictParser(self.data)
 
         self._xref = self._get_xref()
-        self._xref_obj: XRefObj
+        self._xref_obj: XRefObj | None
 
         self._obj_map: dict[int, PDFObj | CMapObj | ObjStm | ContentObj] = {}
 
-        self._catalog_obj: PDFObj = self._get_obj(self._xref_obj.dict[b'Root'], 'PDFObj')
-        self._metadata_obj: PDFObj = self._get_obj(self._xref_obj.dict[b'Info'], 'PDFObj')
+        self._catalog_obj: PDFObj = self._get_obj(self._trailer_dict[b'Root'], 'PDFObj')
+        self._metadata_obj: PDFObj = self._get_obj(self._trailer_dict[b'Info'], 'PDFObj')
 
         self.metadata = self._get_metadata()
 
@@ -1476,6 +1462,13 @@ class PDFTableExtractor:
         self.pages = self._get_pages()
 
     def _get_xref(self):
+        """
+        解析 startxref 指向的 xref 交叉引用表并返回 dict[int, (type, f2, f3)]。
+        过程中设置好 self._trailer_dict 为 trailer 字典；
+        self._xref_obj: 混合式 Xref (entry_count==0) 时为解析 /XRefStm 压缩流的 XRefObj,
+        传统未压缩表时为 None。
+        """
+        self._xref_obj = None
         pos = self.data.rfind(b'startxref')
         assert pos != -1
         self._parser.pos = pos
@@ -1489,22 +1482,52 @@ class PDFTableExtractor:
         assert keyword1 == b'xref'
         self._parser.skip_whitespace()
 
-        num1 = self._parser.read_number()
+        start_obj_id = self._parser.read_number()
         self._parser.skip_whitespace()
-        num2 = self._parser.read_number()
+        entry_count = self._parser.read_number()
         self._parser.skip_whitespace()
 
+        # 条目数为 0: 混合式 Xref, 实际条目位于 trailer 的 /XRefStm 指向的压缩流
+        if entry_count == 0:
+            keyword2 = self._parser.read_name()
+            self._parser.skip_whitespace()
+            assert keyword2 == b'trailer'
+
+            trailer_dict = self._parser.parse_dict()
+            self._trailer_dict = trailer_dict
+
+            start = trailer_dict[b'XRefStm']
+            end = self.data.find(b'endobj', start) + 6
+            self._xref_obj = XRefObj(self.data[start:end])
+
+            return self._xref_obj.get_xref()
+
+        # 条目数大于 0: 传统未压缩 xref 表, 从 start_obj_id 起共 entry_count 条条目
+        xref = {}
+        for i in range(entry_count):
+            self._parser.skip_whitespace()
+            offset = self._parser.read_number()
+            self._parser.skip_whitespace()
+            gen_number = self._parser.read_number()
+            self._parser.skip_whitespace()
+            entry_type = self._parser.read_name()
+            if entry_type == b'n':
+                xref[start_obj_id + i] = (1, offset, gen_number)
+            elif entry_type == b'f':
+                # f: 空闲条目, 与压缩流中的 type 0 一样直接忽略
+                pass
+            else:
+                raise ValueError('unsupported xref entry type: %r' % entry_type)
+
+        self._parser.skip_whitespace()
         keyword2 = self._parser.read_name()
         self._parser.skip_whitespace()
         assert keyword2 == b'trailer'
-        
+
         trailer_dict = self._parser.parse_dict()
+        self._trailer_dict = trailer_dict
 
-        start = trailer_dict[b'XRefStm']
-        end = self.data.find(b'endobj',start) + 6
-        self._xref_obj = XRefObj(self.data[start:end])
-
-        return self._xref_obj.get_xref()
+        return xref
 
     def _get_obj(self, id_or_ref: int | tuple[int, int, str], type: str) -> PDFObj | CMapObj | ObjStm | ContentObj:
         if isinstance(id_or_ref, int):
