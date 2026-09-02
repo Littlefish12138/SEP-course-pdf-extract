@@ -350,19 +350,19 @@ class CMapParser(DictParser):
         w = self.read_name()
         assert w == b'endcodespacerange'
 
-    def parse_bfchar(self, cmap: dict[int, int], n: int):
+    def parse_bfchar(self, cmap: dict[int, str], n: int):
         """解析 beginbfchar...endbfchar, 将 n 对映射加入 cmap"""
         for _ in range(n):
             self.skip_whitespace()
             src = self.read_hexstr()
             self.skip_whitespace()
             dst = self.read_hexstr()
-            cmap[int(src, 16)] = int(dst, 16)
+            cmap[int(src, 16)] = bytes.fromhex(dst).decode('utf-16be')
         self.skip_whitespace()
         w = self.read_name()
         assert w == b'endbfchar'
 
-    def parse_bfrange(self, cmap: dict[int, int], n: int):
+    def parse_bfrange(self, cmap: dict[int, str], n: int):
         """解析 beginbfrange...endbfrange, 将 n 个范围的映射加入 cmap"""
         for _ in range(n):
             self.skip_whitespace()
@@ -376,24 +376,27 @@ class CMapParser(DictParser):
             if self.data[self.pos] == ord('<'):
                 dst_start = self.read_hexstr()
                 d = int(dst_start, 16)
+
+                # 根据 UTF-16BE 编码特征, 不可能产生进位
+                width = ((len(hex(d)) + 1 ) // 4) * 4
                 for i in range(e - s + 1):
-                    cmap[s + i] = d + i
+                    cmap[s + i] = bytes.fromhex(format(d+i,f"0{width}x")).decode('utf-16be')
             elif self.data[self.pos] == ord('['):
-                dst_list = self.parse_array()
-                d = [int(j,16) for j in dst_list]
+                dst_list: list[bytes] = self.parse_array()                
                 for i in range(e - s + 1):
-                    cmap[s + i] = d[i]
+                    cmap[s + i] = bytes.fromhex(dst_list[i]).decode('utf-16be')
+
         self.skip_whitespace()
         w = self.read_name()
         assert w == b'endbfrange'
 
-    def get_cmap(self) -> dict[int, int]:
+    def get_cmap(self) -> dict[int, str]:
         """返回 CMap 映射表, int->int 字典，结果会被缓存"""
         if self._cmap is not None:
             return copy(self._cmap)
 
         self.pos = 0
-        cmap: dict[int, int] = {}
+        cmap: dict[int, str] = {}
 
         while self.pos < len(self.data):
             self.skip_whitespace()
@@ -1594,7 +1597,7 @@ class PDFTableExtractor:
                 assert b'Differences' not in font_obj.dict.keys()
 
                 if encoding == b"WinAnsiEncoding":
-                    decode_callback = lambda text: text.decode()
+                    decode_callback = lambda text: text.decode('cp1252')
                 elif encoding == b"Identity-H":
                     cmap_ref: tuple[int,int,str] = font_obj.dict[b'ToUnicode']
                     cmap_obj: CMapObj = self._get_obj(cmap_ref,'CMapObj')
@@ -1602,7 +1605,7 @@ class PDFTableExtractor:
                     def decode_callback(text: bytes, cmap=cmap_dict) -> str:
                         # 每4个十六进制字符转为一个CID
                         return ''.join(
-                            chr(cmap[int(text[i:i+4], 16)])
+                            cmap[int(text[i:i+4], 16)]
                             for i in range(0, len(text), 4)
                         )
 
