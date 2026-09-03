@@ -7,14 +7,14 @@
  *   node cli.js <pdf文件> <页面索引>    提取单页（0 起始）-> 该页表格列表 JSON
  *   node cli.js <pdf文件> <起始> <结束> 提取 [起始, 结束) 区间页面 -> JSON
  * ============================================================================= */
-'use strict';
+"use strict";
 
-const { PDFTableExtractor } = require('./extract.js');
+const { PDFTableExtractor } = require("./extract.js");
 
 async function main(argv) {
   const file = argv[0];
   if (!file) {
-    console.error('用法: node cli.js <pdf文件> [页面索引] [结束索引]');
+    console.error("用法: node cli.js <pdf文件> [页面索引] [结束索引]");
     process.exit(1);
   }
 
@@ -29,7 +29,7 @@ async function main(argv) {
     result = extractor.extract_table(parseInt(argv[1], 10), parseInt(argv[2], 10));
   }
 
-  process.stdout.write(JSON.stringify(result, null, 1) + '\n');
+  process.stdout.write(JSON.stringify(result, null, 1) + "\n");
 }
 
 main(process.argv.slice(2)).catch(function (err) {

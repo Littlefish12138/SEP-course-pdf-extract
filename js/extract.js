@@ -43,15 +43,12 @@ var NUM_CODES = new Set([
   0x2b, 0x2d, 0x2e, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
 ]);
 // 纯数字字节集合（0-9，对应 Python 的 b'0123456789'）
-var DIGIT_CODES = new Set([
-  0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
-]);
+var DIGIT_CODES = new Set([0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39]);
 // 空白字节集合（对应 Python 的 b' \t\n\r\f'）
 var WS_CODES = new Set([0x20, 0x09, 0x0a, 0x0d, 0x0c]);
 // 名称结束符集合（对应 Python 的 b' \t\n\r\f()<>[]{}/%'）
 var NAME_END_CODES = new Set([
-  0x20, 0x09, 0x0a, 0x0d, 0x0c, 0x28, 0x29, 0x3c, 0x3e, 0x5b, 0x5d, 0x7b, 0x7d,
-  0x2f, 0x25,
+  0x20, 0x09, 0x0a, 0x0d, 0x0c, 0x28, 0x29, 0x3c, 0x3e, 0x5b, 0x5d, 0x7b, 0x7d, 0x2f, 0x25,
 ]);
 // read_string 中允许的转义字符（对应 Python 的 b'\\()'）
 var ESC_CODES = new Set([0x5c, 0x28, 0x29]);
@@ -65,10 +62,7 @@ function bytesToLatin1(bytes) {
     var s = "";
     var CHUNK = 0x8000;
     for (var i = 0; i < bytes.length; i += CHUNK) {
-      s += String.fromCharCode.apply(
-        null,
-        bytes.subarray(i, Math.min(i + CHUNK, bytes.length)),
-      );
+      s += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + CHUNK, bytes.length)));
     }
     return s;
   }
@@ -194,11 +188,7 @@ async function inflateWithDecompressionStream(bytes) {
 }
 
 (function installInflate() {
-  if (
-    typeof process !== "undefined" &&
-    process.versions &&
-    process.versions.node
-  ) {
+  if (typeof process !== "undefined" && process.versions && process.versions.node) {
     // Node.js 环境
     var zlib = require("zlib");
     inflateAsync = async function (latin1Str) {
@@ -234,10 +224,7 @@ function BaseParser(data) {
 }
 
 BaseParser.prototype.skipWhitespace = function () {
-  while (
-    this.pos < this.data.length &&
-    WS_CODES.has(this.data.charCodeAt(this.pos))
-  ) {
+  while (this.pos < this.data.length && WS_CODES.has(this.data.charCodeAt(this.pos))) {
     this.pos += 1;
   }
 };
@@ -254,10 +241,7 @@ BaseParser.prototype.readNumber = function () {
       this.pos += 1;
     }
   }
-  while (
-    this.pos < this.data.length &&
-    NUM_CODES.has(this.data.charCodeAt(this.pos))
-  ) {
+  while (this.pos < this.data.length && NUM_CODES.has(this.data.charCodeAt(this.pos))) {
     this.pos += 1;
   }
   var s = this.data.substring(start, this.pos);
@@ -276,10 +260,7 @@ BaseParser.prototype.readHexStr = function () {
   assert(this.data.charCodeAt(this.pos) === 0x3c, "expected '<'");
   this.pos += 1;
   var start = this.pos;
-  while (
-    this.pos < this.data.length &&
-    this.data.charCodeAt(this.pos) !== 0x3e
-  ) {
+  while (this.pos < this.data.length && this.data.charCodeAt(this.pos) !== 0x3e) {
     this.pos += 1;
   }
   var inner = this.data.substring(start, this.pos);
@@ -306,15 +287,12 @@ BaseParser.prototype.readString = function () {
       // 转义字符情形，读取下一个被转义的内容
       this.pos += 1;
       assert(
-        this.pos < this.data.length &&
-          ESC_CODES.has(this.data.charCodeAt(this.pos)),
+        this.pos < this.data.length && ESC_CODES.has(this.data.charCodeAt(this.pos)),
         "unexpected escape character in string",
       );
       result += this.data.charAt(this.pos);
     } else if (ch === 0x28) {
-      throw new Error(
-        "Unexpected '(', it was supported to be '\\\\(', at pos=" + this.pos,
-      );
+      throw new Error("Unexpected '(', it was supported to be '\\\\(', at pos=" + this.pos);
     } else if (ch === 0x29) {
       break;
     } else {
@@ -342,10 +320,7 @@ BaseParser.prototype.readName = function () {
 
   // 名称结束符：空白、分隔符
   this.pos += 1;
-  while (
-    this.pos < this.data.length &&
-    !NAME_END_CODES.has(this.data.charCodeAt(this.pos))
-  ) {
+  while (this.pos < this.data.length && !NAME_END_CODES.has(this.data.charCodeAt(this.pos))) {
     this.pos += 1;
   }
   return this.data.substring(start, this.pos);
@@ -375,16 +350,10 @@ DictParser.prototype.parseNumberOrRef = function () {
   var savedPos = this.pos;
   this.skipWhitespace();
   // 尝试匹配引用：第二个数字 + R
-  if (
-    this.pos < this.data.length &&
-    NUM_CODES.has(this.data.charCodeAt(this.pos))
-  ) {
+  if (this.pos < this.data.length && NUM_CODES.has(this.data.charCodeAt(this.pos))) {
     var b = this.readNumber();
     this.skipWhitespace();
-    if (
-      this.pos < this.data.length &&
-      this.data.charCodeAt(this.pos) === 0x52
-    ) {
+    if (this.pos < this.data.length && this.data.charCodeAt(this.pos) === 0x52) {
       // 'R'
       // R 后面应当是空白或换行符或者列表结束
       assert(
@@ -472,10 +441,7 @@ DictParser.prototype.parseValue = function () {
   } else if (ch === 0x5b) {
     return this.parseArray();
   } else if (ch === 0x3c) {
-    if (
-      this.pos + 1 < this.data.length &&
-      this.data.charCodeAt(this.pos + 1) === 0x3c
-    ) {
+    if (this.pos + 1 < this.data.length && this.data.charCodeAt(this.pos + 1) === 0x3c) {
       // 嵌套字典 <<...>>
       return this.parseDict();
     } else {
@@ -500,10 +466,7 @@ DictParser.prototype.parseValue = function () {
     return this.parseNumberOrRef();
   } else {
     throw new Error(
-      "Unexpected byte " +
-        JSON.stringify(String.fromCharCode(ch)) +
-        " at position " +
-        this.pos,
+      "Unexpected byte " + JSON.stringify(String.fromCharCode(ch)) + " at position " + this.pos,
     );
   }
 };
@@ -566,10 +529,7 @@ ObjStmParser.prototype.getOffsetMap = function () {
   // 读取所有 (对象编号, 偏移量) 对，直到遇到非数字内容
   while (true) {
     this.skipWhitespace();
-    if (
-      this.pos >= this.data.length ||
-      !DIGIT_CODES.has(this.data.charCodeAt(this.pos))
-    ) {
+    if (this.pos >= this.data.length || !DIGIT_CODES.has(this.data.charCodeAt(this.pos))) {
       break;
     }
     var objId = this.readNumber();
@@ -648,10 +608,7 @@ CMapParser.prototype.parseCodeSpaceRange = function (n) {
     var start = this.readHexStr();
     this.skipWhitespace();
     var end = this.readHexStr();
-    assert(
-      start === "0000" && end === "FFFF",
-      "codespacerange must be 0000~FFFF",
-    );
+    assert(start === "0000" && end === "FFFF", "codespacerange must be 0000~FFFF");
   }
   this.skipWhitespace();
   var w = this.readName();
@@ -779,15 +736,7 @@ function Rect(x, y, width, height, clip, fillColor) {
     this.y2 = Math.min(y + height, clip.y2);
     assert(
       this.x1 <= this.x2 && this.y1 <= this.y2,
-      "矩形 (" +
-        x +
-        ", " +
-        y +
-        ", " +
-        width +
-        ", " +
-        height +
-        ") 与裁剪区域无交集",
+      "矩形 (" + x + ", " + y + ", " + width + ", " + height + ") 与裁剪区域无交集",
     );
   }
   this.fillColor = fillColor === undefined ? null : fillColor; // 填充色: g 灰度 / rg (r,g,b)，null 表示默认(黑)
@@ -1166,10 +1115,7 @@ ContentParser.prototype._execute = function (op, operands) {
     this._mcStack.push(makeScope("BDC", { block: block }));
   } else if (op === "EMC") {
     var frame2 = this._mcStack.pop();
-    assert(
-      frame2 !== undefined &&
-        (frame2.kind === "BDC" || frame2.kind === "Artifact"),
-    );
+    assert(frame2 !== undefined && (frame2.kind === "BDC" || frame2.kind === "Artifact"));
     if (frame2.kind === "BDC" && frame2.block !== null) {
       this.markedBlocks.push(frame2.block);
     } else if (frame2.kind === "Artifact" && frame2.block !== null) {
@@ -1231,17 +1177,7 @@ ContentParser.prototype._execute = function (op, operands) {
     // 翻译成对应的 TextItem 类
     for (var gi = 0; gi < groups.length; gi++) {
       var group = groups[gi];
-      items.push(
-        new TextItem(
-          this._font,
-          x,
-          y,
-          group[1].join(""),
-          group[1],
-          group[0],
-          this._clip,
-        ),
-      );
+      items.push(new TextItem(this._font, x, y, group[1].join(""), group[1], group[0], this._clip));
     }
   } else if (op === "Tj") {
     var tjOperand = operands.pop();
@@ -1251,15 +1187,7 @@ ContentParser.prototype._execute = function (op, operands) {
     var x2 = baseline2[0];
     var y2 = baseline2[1];
     this._currentItems().push(
-      new TextItem(
-        this._font,
-        x2,
-        y2,
-        tjOperand[0],
-        [tjOperand[0]],
-        tjOperand[1],
-        this._clip,
-      ),
+      new TextItem(this._font, x2, y2, tjOperand[0], [tjOperand[0]], tjOperand[1], this._clip),
     );
   } else if (op === "Tc") {
     operands.pop();
@@ -1410,9 +1338,7 @@ PDFObj.prototype._getStream = function () {
     var end = this.data.indexOf("endstream");
     return this.data.substring(start, end);
   } else {
-    throw new Error(
-      "Unexpected keyword " + JSON.stringify(keyword) + " in obj" + this.id,
-    );
+    throw new Error("Unexpected keyword " + JSON.stringify(keyword) + " in obj" + this.id);
   }
 };
 
@@ -1670,9 +1596,7 @@ ContentObj.prototype.getCells = function () {
       var centers = [];
       for (var bi2 = 0; bi2 < boundaries.length; bi2++) {
         var rows = boundaries[bi2];
-        centers.push(
-          (localYs[rows[0]] + localYs[rows[rows.length - 1] + 1]) / 2,
-        );
+        centers.push((localYs[rows[0]] + localYs[rows[rows.length - 1] + 1]) / 2);
       }
       return centers.reverse();
     }
@@ -1709,9 +1633,7 @@ ContentObj.prototype.getCells = function () {
       var centers = [];
       for (var bi3 = 0; bi3 < boundaries.length; bi3++) {
         var cols = boundaries[bi3];
-        centers.push(
-          (localXs[cols[0]] + localXs[cols[cols.length - 1] + 1]) / 2,
-        );
+        centers.push((localXs[cols[0]] + localXs[cols[cols.length - 1] + 1]) / 2);
       }
       return centers;
     }
@@ -1730,9 +1652,7 @@ ContentObj.prototype.getCells = function () {
         }
       }
       if (best > LINE_EDGE_TOLERANCE) {
-        throw new Error(
-          "cell edge " + value + " is too far from any table line",
-        );
+        throw new Error("cell edge " + value + " is too far from any table line");
       }
       return index;
     }
@@ -1813,12 +1733,7 @@ ContentObj.prototype.getCells = function () {
       var x2 = localXs[liMax + 1];
       var y1 = localYs[ljMin];
       var y2 = localYs[ljMax + 1];
-      if (
-        liMin === 0 ||
-        liMax === width - 1 ||
-        ljMin === 0 ||
-        ljMax === height - 1
-      ) {
+      if (liMin === 0 || liMax === width - 1 || ljMin === 0 || ljMax === height - 1) {
         return; // 贴边的白色区域不是被四面包围的单元格
       }
       var cellRect = new Rect(x1, y1, x2 - x1, y2 - y1);
@@ -1828,10 +1743,7 @@ ContentObj.prototype.getCells = function () {
       var colEnd = nearestIndex(colBoundaries, cellRect.x2);
       var rowStart = nearestIndex(rowBoundaries, cellRect.y2);
       var rowEnd = nearestIndex(rowBoundaries, cellRect.y1);
-      assert(
-        colStart < colEnd && rowStart < rowEnd,
-        "invalid cell logical range",
-      );
+      assert(colStart < colEnd && rowStart < rowEnd, "invalid cell logical range");
       cells.push({
         row_start: rowStart,
         col_start: colStart,
@@ -1880,9 +1792,7 @@ ContentObj.prototype.getCells = function () {
     return idx;
   });
   order.sort(function (a, b) {
-    return (
-      tableKeys[b][0] - tableKeys[a][0] || tableKeys[a][1] - tableKeys[b][1]
-    );
+    return tableKeys[b][0] - tableKeys[a][0] || tableKeys[a][1] - tableKeys[b][1];
   });
   var sortedTables = [];
   for (var oi = 0; oi < order.length; oi++) {
@@ -1952,11 +1862,7 @@ ContentObj.prototype.getTables = function () {
       var allClipInsideCell = true;
       for (var j = 0; j < block.textItems.length; j++) {
         var item = block.textItems[j];
-        if (
-          item.clip === null ||
-          item.clip === undefined ||
-          !cell.rect.containsRect(item.clip)
-        ) {
+        if (item.clip === null || item.clip === undefined || !cell.rect.containsRect(item.clip)) {
           allClipInsideCell = false;
           break;
         }
@@ -2123,11 +2029,7 @@ XRefObj.prototype.getXref = function () {
       continue;
     } else if (objType === 1 || objType === 2) {
       var num2 = readBigEndian(this.stream, i + this.w[0], this.w[1]);
-      var num3 = readBigEndian(
-        this.stream,
-        i + this.w[0] + this.w[1],
-        this.w[2],
-      );
+      var num3 = readBigEndian(this.stream, i + this.w[0] + this.w[1], this.w[2]);
       result.set(Math.floor(i / width), [objType, num2, num3]);
     }
   }
@@ -2227,11 +2129,7 @@ function PDFTableExtractor(data) {
 /** 解析入口参数（文件路径 / Uint8Array / ArrayBuffer）为 latin1 字符串 */
 function resolveData(pathOrBytes) {
   if (typeof pathOrBytes === "string") {
-    if (
-      typeof process !== "undefined" &&
-      process.versions &&
-      process.versions.node
-    ) {
+    if (typeof process !== "undefined" && process.versions && process.versions.node) {
       // Node.js 环境：按路径读取文件
       var fs = require("fs");
       return bytesToLatin1(fs.readFileSync(pathOrBytes));
@@ -2260,10 +2158,7 @@ PDFTableExtractor.prototype._initAsync = async function () {
 
   this.metadata = this._getMetadata();
 
-  this._pagesRoot = await this._getObj(
-    this._catalogObj.dict["Pages"],
-    "PDFObj",
-  );
+  this._pagesRoot = await this._getObj(this._catalogObj.dict["Pages"], "PDFObj");
 
   this.pages = await this._getPages();
 };
@@ -2407,11 +2302,7 @@ PDFTableExtractor.prototype._getMetadata = function () {
       continue;
     }
     var value = metaData[key];
-    if (
-      value.length >= 2 &&
-      value.charCodeAt(0) === 0xfe &&
-      value.charCodeAt(1) === 0xff
-    ) {
+    if (value.length >= 2 && value.charCodeAt(0) === 0xfe && value.charCodeAt(1) === 0xff) {
       metadata[key] = utf16beDecode(value);
     } else {
       metadata[key] = utf8Decode(value);
@@ -2465,9 +2356,7 @@ PDFTableExtractor.prototype._getPages = async function () {
             // 每 4 个十六进制字符转为一个 CID
             var out = "";
             for (var i = 0; i < text.length; i += 4) {
-              out += String.fromCodePoint(
-                cmap.get(parseInt(text.substr(i, 4), 16)),
-              );
+              out += String.fromCodePoint(cmap.get(parseInt(text.substr(i, 4), 16)));
             }
             return out;
           };
@@ -2530,8 +2419,7 @@ PDFTableExtractor.prototype.extract_table = function () {
       indexList = arg;
     } else {
       throw new TypeError(
-        "Unsupported argument type: " +
-          (typeof arg === "number" ? "float" : typeof arg),
+        "Unsupported argument type: " + (typeof arg === "number" ? "float" : typeof arg),
       );
     }
   } else if (args.length === 2) {
@@ -2558,8 +2446,7 @@ PDFTableExtractor.prototype.extract_table = function () {
 };
 
 // 与 Python 版一致的 snake_case 接口
-PDFTableExtractor.prototype.extractTable =
-  PDFTableExtractor.prototype.extract_table;
+PDFTableExtractor.prototype.extractTable = PDFTableExtractor.prototype.extract_table;
 
 // ---------------- 导出 ----------------
 // 兼容 Node.js（CommonJS）与浏览器（直接作为全局使用）
