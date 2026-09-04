@@ -113,8 +113,6 @@ class DictParser(BaseParser):
     def __init__(self, data):
         super().__init__(data)
 
-
-
     def parse_number_or_ref(self):
         """
         根据周边位置判断解析策略, 解析出数字或引用 (a b R)\n
@@ -252,19 +250,11 @@ class DictParser(BaseParser):
 
 class ObjStmParser(BaseParser):
     r"""解析 /Type 为 /ObjStm 的内容流"""
-    def  __init__(self, raw_data: bytes = bytes(), data: bytes = bytes()):
+    def __init__(self, data: bytes):
         """
-        :param raw_data: 未被解压的内容流二进制数据
         :param data: 已经解压的内容流二进制数据
         """
-        if raw_data:
-            self.raw_data = raw_data
-            decoded_data = zlib.decompress(self.raw_data)
-            super().__init__(decoded_data)
-        elif data:
-            super().__init__(data)
-        else:
-            raise ValueError("ObjStmParser requires at least one argument, raw_data or data.")
+        super().__init__(data)
 
         self.offset_map = self.get_offset_map()   # obj_id -> (start, end)
         self.obj_map: dict[int, PDFObj] = {}
@@ -322,19 +312,12 @@ class ObjStmParser(BaseParser):
 
 class CMapParser(DictParser):
     """解析CMap流对象的内容流"""
-    def __init__(self, raw_data: bytes = bytes(), data: bytes = bytes()):
+    def __init__(self, data):
         """
-        :param raw_data: 未被解压的内容流二进制数据
         :param data: 已经解压的内容流二进制数据
         """
-        if raw_data:
-            self.raw_data = raw_data
-            decoded_data = zlib.decompress(self.raw_data)
-            super().__init__(decoded_data)
-        elif data:
-            super().__init__(data)
-        else:
-            raise ValueError("ContentParser requires at least one argument, raw_data or data.")
+        super().__init__(data)
+
         self._cmap: dict[int, int] | None = None
         self._info: dict = {}
 
@@ -443,19 +426,11 @@ class CMapParser(DictParser):
 
 class ContentParser(DictParser):
     """解析页面内容流对象的内容流"""
-    def __init__(self, raw_data: bytes = bytes(), data: bytes = bytes()):
+    def __init__(self, data: bytes):
         """
-        :param raw_data: 未被解压的内容流二进制数据
         :param data: 已经解压的内容流二进制数据
         """
-        if raw_data:
-            self.raw_data = raw_data
-            decoded_data = zlib.decompress(self.raw_data)
-            super().__init__(decoded_data)
-        elif data:
-            super().__init__(data)
-        else:
-            raise ValueError("ContentParser requires at least one argument, raw_data or data.")
+        super().__init__(data)
 
     def parse(self):
         """遍历整个内容流一次, 提取绘制指令与标记内容块
@@ -984,7 +959,7 @@ class PDFObj:
         self.id = id if id is not None else self._get_id()
         self.dict = self._get_dict()
 
-        self.raw_stream = self._get_stream()
+        self.decoded_stream = self._get_stream()
         
 
     def _get_id(self) -> int:
@@ -1006,6 +981,9 @@ class PDFObj:
         return self.parser.parse_dict()
 
     def _get_stream(self) -> bytes | None:
+        """
+        获取解压后的 stream
+        """
         self.parser.skip_whitespace()
         if self.parser.pos >= len(self.data)-1:
             # 没有内容流的情形
@@ -1017,8 +995,8 @@ class PDFObj:
         elif keyword == b'stream':
             self.parser.skip_whitespace()
             start = self.parser.pos
-            end = self.data.find(b'endstream')
-            return self.data[start:end]
+            length = self.dict[b'Length']
+            return zlib.decompress(self.data[start:start+length])
         else:
             raise ValueError(f"Unexpect keyword {keyword} in obj{self.id}")
         
@@ -1027,8 +1005,8 @@ class PDFObj:
 class ContentObj(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
-        assert self.raw_stream is not None
-        self.content_parser = ContentParser(self.raw_stream)
+        assert self.decoded_stream is not None
+        self.content_parser = ContentParser(self.decoded_stream)
         self.content_parser.parse()
 
         self._cells: list[dict] = None
@@ -1348,9 +1326,9 @@ class ContentObj(PDFObj):
 class ObjStm(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
-        assert self.raw_stream is not None
+        assert self.decoded_stream is not None
         assert self.dict[b'Type'] == b'ObjStm'
-        self.objstm_parser = ObjStmParser(self.raw_stream)
+        self.objstm_parser = ObjStmParser(self.decoded_stream)
 
     def get_obj(self, id: int) -> PDFObj | None:
         return self.objstm_parser.parse_obj(id)
@@ -1358,20 +1336,18 @@ class ObjStm(PDFObj):
 class CMapObj(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
-        assert self.raw_stream is not None
-        self.cmap_parser = CMapParser(self.raw_stream)
+        assert self.decoded_stream is not None
+        self.cmap_parser = CMapParser(self.decoded_stream)
         self.cmap = self.cmap_parser.get_cmap()
 
 class XRefObj(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
-        assert self.raw_stream is not None
+        assert self.decoded_stream is not None
         assert self.dict[b'Type'] == b'XRef'
 
         self.w = self.dict[b'W']
         assert len(self.w) == 3 and all(isinstance(v,int) for v in self.w)
-
-        self.stream = zlib.decompress(self.raw_stream)
 
         self.xref = self.get_xref()
 
@@ -1383,13 +1359,13 @@ class XRefObj(PDFObj):
         """
         width = sum(self.w)  # 存储映射 obj_id -> start_offset
         result = {} 
-        for i in range(0, len(self.stream), width):
-            obj_type = int.from_bytes(self.stream[i : i + self.w[0]])
+        for i in range(0, len(self.decoded_stream), width):
+            obj_type = int.from_bytes(self.decoded_stream[i : i + self.w[0]])
             if obj_type == 0:
                 continue
             elif obj_type in (1, 2):
-                num2 = int.from_bytes(self.stream[i + self.w[0] : i + self.w[0] + self.w[1]])
-                num3 = int.from_bytes(self.stream[i + self.w[0] + self.w[1] : i + width])
+                num2 = int.from_bytes(self.decoded_stream[i + self.w[0] : i + self.w[0] + self.w[1]])
+                num3 = int.from_bytes(self.decoded_stream[i + self.w[0] + self.w[1] : i + width])
                 result[i//width] = (obj_type, num2, num3)
         
         return result
