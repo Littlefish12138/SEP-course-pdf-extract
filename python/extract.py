@@ -472,6 +472,9 @@ class ContentParser(DictParser):
         self.marked_blocks: list[MarkedContentBlock] = []
         self.artifacts: list[Artifact] = []
 
+        # 存储不属于 MarkedContentBlock 和 Artifact 块的文本
+        self.unmarked_items: list[TextItem] = []
+
         # q/Q 与 BDC/EMC 各自成对、可以互相交错(如 q...BDC...Q...EMC),
         # 因此分别使用图形状态栈与标记内容栈进行管理
         self._gs_stack: list[_Scope] = []
@@ -569,14 +572,18 @@ class ContentParser(DictParser):
         return None
 
     def _current_items(self) -> list[TextItem]:
-        """返回当前文本指令应写入的 TextItem 列表:
-        位于 Artifact 构件块内部时为该 Artifact 的 items,
-        否则为最内层标记内容块的 text_items"""
+        """
+        按照如下优先级, 返回当前文本指令应写入的 TextItem 列表:
+        1. 若当前位于 Artifact 标记内容块内, 则返回该 Artifact 标记内容块的 TextItem 列表
+        2. 若当前位于 MarkedContentBlock 标记内容块内, 则返回该 MarkedContentBlock 标记内容块的 TextItem 列表
+        3. 若1和2均失败, 则写入 未标记的 TextItem 列表中
+        """
         if self._active_artifact is not None:
-            return self._active_artifact.items
-        block = self._active_mc_block
-        assert block is not None
-        return block.text_items
+            return self._active_artifact.text_items
+        elif self._active_mc_block is not None:
+            return self._active_mc_block.text_items
+        else:
+            return self.unmarked_items
 
     def _execute(self, op: bytes, operands: list):
         """执行内容流运算符, 操作数已按出现顺序压入 operands 栈"""
@@ -624,8 +631,6 @@ class ContentParser(DictParser):
             self._active_artifact = self._nearest_artifact()
 
         elif op == b'BT':
-            block = self._active_mc_block
-
             # 新文本对象: 文本矩阵/文本行矩阵重置为单位矩阵
             self._text_stack.append(None)
 
@@ -660,12 +665,12 @@ class ContentParser(DictParser):
 
             # 连续同源段将合并为一个 TextItem
             groups: list[tuple[bytes, list[bytes]]] = []
-            # groups 中单个元素的格式为 元组(来源 , 内容)
-            # 例如 ( b'2025-', b'()' ) 或者 ( b'119C103A', b'<>')
+            # groups 中单个元素的为 元组(来源 , 内容) 或者 间距调整数字
+            # 例如 ( b'()' , b'2025-' ) 或者 ( b'<>' , b'119C103A' )
             for element in elements:
                 if not isinstance(element, tuple):
                     # 为字距调整数字, 不需要
-                    continue    
+                    continue
                 data, source = element
                 if groups and groups[-1][0] == source:
                     # 按相同进行合并
@@ -883,10 +888,10 @@ class Rect:
                     and (abs(value.y2 - self.y2) <= TOLERANCE))
 
     def __str__(self):
-        return f'Rect: x1={self.x1}, x2={self.x2}, y1={self.y1}, y2={self.y2}, fill_color={self.fill_color}'
+        return self.__repr__()
 
     def __repr__(self):
-        return f'Rect: x1={self.x1}, x2={self.x2}, y1={self.y1}, y2={self.y2}, fill_color={self.fill_color}'
+        return f'Rect(x1={self.x1}, x2={self.x2}, y1={self.y1}, y2={self.y2}, fill_color={self.fill_color})'
 
 
 class _Scope:
@@ -940,29 +945,35 @@ class TextItem:
         self.clip = clip      # 裁剪矩形
 
     def __str__(self):
-        return f'text: font={self.font}, base_line=({self.x},{self.y}), text={self.text}, source={self.source}, clip={self.clip}'
+        return self.__repr__()
 
     def __repr__(self):
-        return f'text: font={self.font}, base_line=({self.x},{self.y}), text={self.text}, source={self.source}, clip={self.clip}'
+        return f'TextItem(font={self.font}, base_line=({self.x},{self.y}), text={self.text}, source={self.source}, clip={self.clip})'
 
 class MarkedContentBlock:
     """代表一个 /P <<...>> BDC...EMC 或 /Span <<...>> BDC...EMC 标记内容块"""
-    def __init__(self, mark_type: bytes , mcid=None):
-        self.mark_type = mark_type               # 进入 BDC 时的裁剪区域
+    def __init__(self, mark_type: bytes , mcid: int = None):
+        self.mark_type = mark_type          # 标记内容块的类型, 当前为 b'P' 或者 b'Span'
         self.mcid = mcid                    # /MCID 值, 未给出时为 None
         self.text_items: list[TextItem] = []
 
     def __str__(self):
-        return f'MarkedContentBlock: mcid={self.mcid},type={self.mark_type}, text_items={self.text_items}'
+        return self.__repr__()
 
     def __repr__(self):
-        return f'MarkedContentBlock: mcid={self.mcid},type={self.mark_type}, text_items={self.text_items}'
+        return f'MarkedContentBlock(mark_type={self.mark_type}, mcid={self.mcid}, text_items={self.text_items})'
 
 class Artifact:
     """代表一个 /Artifact BMC...EMC 构件块, 仅存储其中的文本内容,
     块内的图形指令与普通图形一样存入 ContentParser 的 rects 与 lines"""
     def __init__(self):
-        self.items: list[TextItem] = []
+        self.text_items: list[TextItem] = []
+
+    def __str__(self):
+        return self.__repr__()
+
+    def __repr__(self):
+        return f'Artifact(text_items={self.text_items})'
 
 # =======================  pdf 对象类  =======================
 
@@ -1464,10 +1475,11 @@ class PDFTableExtractor:
 
         self.pages = self._get_pages()
 
-    def _get_xref(self):
+    def _get_xref(self) -> dict[int, tuple[int, int, int]]:
         """
-        解析 startxref 指向的 xref 交叉引用表并返回 dict[int, (type, f2, f3)]。
-        过程中设置好 self._trailer_dict 为 trailer 字典；
+        解析 startxref 指向的 xref 交叉引用表,
+        
+        过程中设置 self._trailer_dict 为 pdf 的 trailer 字典；
         self._xref_obj: 混合式 Xref (entry_count==0) 时为解析 /XRefStm 压缩流的 XRefObj,
         传统未压缩表时为 None。
         """
@@ -1581,8 +1593,8 @@ class PDFTableExtractor:
         page_list = []
 
         for index, ref in enumerate(self._pages_root.dict[b'Kids']):
-            page_obj_id = ref[0]
-            page_obj: PDFObj = self._get_obj(page_obj_id,'PDFObj')
+
+            page_obj: PDFObj = self._get_obj(ref,'PDFObj')
 
             content_ref = page_obj.dict[b'Contents']
             content_obj: ContentObj = self._get_obj(content_ref, 'ContentObj')
