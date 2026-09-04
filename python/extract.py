@@ -2,6 +2,7 @@ from __future__ import annotations
 import zlib
 from copy import copy
 from typing import overload
+from functools import cached_property
 
 
 # 全局变量
@@ -959,7 +960,7 @@ class PDFObj:
         self.id = id if id is not None else self._get_id()
         self.dict = self._get_dict()
 
-        self.decoded_stream = self._get_stream()
+        self.raw_stream = self._get_raw_stream()
         
 
     def _get_id(self) -> int:
@@ -980,9 +981,9 @@ class PDFObj:
         self.parser.skip_whitespace()
         return self.parser.parse_dict()
 
-    def _get_stream(self) -> bytes | None:
+    def _get_raw_stream(self) -> bytes | None:
         """
-        获取解压后的 stream
+        获取未解压的 stream
         """
         self.parser.skip_whitespace()
         if self.parser.pos >= len(self.data)-1:
@@ -996,16 +997,17 @@ class PDFObj:
             self.parser.skip_whitespace()
             start = self.parser.pos
             length = self.dict[b'Length']
-            return zlib.decompress(self.data[start:start+length])
+            return self.data[start:start+length]
         else:
             raise ValueError(f"Unexpect keyword {keyword} in obj{self.id}")
         
-
+    @cached_property
+    def decoded_stream(self):
+        return zlib.decompress(self.raw_stream)
 
 class ContentObj(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
-        assert self.decoded_stream is not None
         self.content_parser = ContentParser(self.decoded_stream)
         self.content_parser.parse()
 
@@ -1326,9 +1328,12 @@ class ContentObj(PDFObj):
 class ObjStm(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
-        assert self.decoded_stream is not None
+        assert self.raw_stream is not None
         assert self.dict[b'Type'] == b'ObjStm'
-        self.objstm_parser = ObjStmParser(self.decoded_stream)
+
+    @cached_property
+    def objstm_parser(self):
+        return ObjStmParser(self.decoded_stream)
 
     def get_obj(self, id: int) -> PDFObj | None:
         return self.objstm_parser.parse_obj(id)
@@ -1336,36 +1341,42 @@ class ObjStm(PDFObj):
 class CMapObj(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
-        assert self.decoded_stream is not None
-        self.cmap_parser = CMapParser(self.decoded_stream)
-        self.cmap = self.cmap_parser.get_cmap()
+        assert self.raw_stream is not None
+
+    @cached_property
+    def cmap_parser(self):
+        return CMapParser(self.decoded_stream)
+
+    @cached_property
+    def cmap(self):
+        return self.cmap_parser.get_cmap()
 
 class XRefObj(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
-        assert self.decoded_stream is not None
+        assert self.raw_stream is not None
         assert self.dict[b'Type'] == b'XRef'
 
         self.w = self.dict[b'W']
         assert len(self.w) == 3 and all(isinstance(v,int) for v in self.w)
 
-        self.xref = self.get_xref()
-
-    def get_xref(self) -> dict[int,tuple[int, int, int]]:
+    @cached_property
+    def xref(self) -> dict[int,tuple[int, int, int]]:
         """
         根据 id 解析偏移量, 返回xref交叉引用表id->offset, offset为元组, 第一位为生成号, 第二位按照不同情况为
         1. 类型为 1 (普通对象), 第二位为(start,gen_number), 表示起始索引和生成号
         2. 类型为 2 (压缩对象), 第二位为(所在ObjStm对象编号, 索引)
         """
+        decoded_stream = self.decoded_stream
         width = sum(self.w)  # 存储映射 obj_id -> start_offset
         result = {} 
-        for i in range(0, len(self.decoded_stream), width):
-            obj_type = int.from_bytes(self.decoded_stream[i : i + self.w[0]])
+        for i in range(0, len(decoded_stream), width):
+            obj_type = int.from_bytes(decoded_stream[i : i + self.w[0]])
             if obj_type == 0:
                 continue
             elif obj_type in (1, 2):
-                num2 = int.from_bytes(self.decoded_stream[i + self.w[0] : i + self.w[0] + self.w[1]])
-                num3 = int.from_bytes(self.decoded_stream[i + self.w[0] + self.w[1] : i + width])
+                num2 = int.from_bytes(decoded_stream[i + self.w[0] : i + self.w[0] + self.w[1]])
+                num3 = int.from_bytes(decoded_stream[i + self.w[0] + self.w[1] : i + width])
                 result[i//width] = (obj_type, num2, num3)
         
         return result
@@ -1491,7 +1502,7 @@ class PDFTableExtractor:
             end = self.data.find(b'endobj', start) + 6
             self._xref_obj = XRefObj(self.data[start:end])
 
-            return self._xref_obj.get_xref()
+            return self._xref_obj.xref
 
         # 条目数大于 0: 传统未压缩 xref 表, 从 start_obj_id 起共 entry_count 条条目
         xref = {}
