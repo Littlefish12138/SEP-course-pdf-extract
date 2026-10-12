@@ -1,8 +1,9 @@
 from __future__ import annotations
 import zlib
 from copy import copy
-from typing import overload
+from typing import overload, Iterable
 from functools import cached_property
+from dataclasses import dataclass
 
 
 # 全局变量
@@ -441,6 +442,7 @@ class ContentParser(DictParser):
         - self.lines: 使用 m l S 画出的线列表(保存时附带当时的裁剪区域)
         - self.marked_blocks: /P <<...>> BDC...EMC 标记内容块列表
         - self.artifacts: /Artifact BMC...EMC 构件块列表, 存储其中的文本
+        - self.unmarked_items: 不属于页眉页脚工件、标记内容块的文本
         """
         self.pos = 0
         self.rects: list[Rect] = []
@@ -500,6 +502,8 @@ class ContentParser(DictParser):
             else:
                 op = self.read_name()
                 self._execute(op, operands)
+
+        return ContentStream(self.rects, self.lines, self.marked_blocks, self.artifacts, self.unmarked_items)
 
     def read_text_array(self) -> list:
         """
@@ -951,6 +955,14 @@ class Artifact:
     def __repr__(self):
         return f'Artifact(text_items={self.text_items})'
 
+@dataclass
+class ContentStream:
+    rects: list[Rect]
+    lines: list[Line]
+    marked_blocks: list[MarkedContentBlock]
+    artifacts: list[Artifact]
+    unmarked_items: list[TextItem]
+
 # =======================  pdf 对象类  =======================
 
 class PDFObj:
@@ -1008,323 +1020,41 @@ class PDFObj:
 class ContentObj(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
-        self.content_parser = ContentParser(self.decoded_stream)
+
         self.content_parser.parse()
 
         self._cells: list[dict] = None
 
         self._tables: list[dict] = None
 
-    def get_cells(self) -> list[dict]:
-        """
-        从content_parser中解析出的lines和rects重建表格
-        重建逻辑
-        1. 预处理, 丢弃非纯黑色的矩形或线条
-        2. 将纯黑色网格单元按四连通分组, 每个黑色连通分量视为一个表格
-        3. 在每个黑色连通分量内部以黑色作为“墙”切割出单元格
-        4. 从黑色网格中识别横竖表格线, 建立逻辑行列
-        5. 将每个单元格映射到逻辑行列, 得到 row_start/col_start/row_span/col_span
-        """
+    @cached_property
+    def content_parser(self):
+        return ContentParser(self.decoded_stream)
 
-        if self._cells is not None:
-            return self._cells
+    @cached_property
+    def content_stream(self):
+        return self.content_parser.parse()
 
-        def _is_pure_black(color) -> bool:
-            """
-            预处理函数: 用于判断填充/描边色是否为纯黑
-            g/G 指令记录单个灰度值, rg/RG 指令记录 (r,g,b) 元组;
-            None 表示该指令未出现, 按 PDF 规范图形状态默认填充/描边色为黑色。
-            """
-            if color is None:
-                return True
-            if isinstance(color, tuple):
-                return all(c == 0 for c in color)
-            return color == 0 
+    @property
+    def rects(self):
+        return self.content_stream.rects
 
-        black_rects = [r for r in self.content_parser.rects 
-                           if _is_pure_black(r.fill_color)]
-        black_rects.extend(ln.rect() for ln in self.content_parser.lines
-                           if _is_pure_black(ln.stroke_color))
-        if not black_rects:
-            return []
-        # 网格边界: 所有黑色矩形在 x/y 方向的边s
-        xs = sorted({round(v,6) for r in black_rects for v in (r.x1, r.x2)})
-        ys = sorted({round(v,6) for r in black_rects for v in (r.y1, r.y2)})
-        nx = len(xs) - 1
-        ny = len(ys) - 1
+    @property
+    def lines(self):
+        return self.content_stream.lines
 
-        assert nx > 0 and ny > 0
+    @property
+    def marked_blocks(self):
+        return self.content_stream.marked_blocks
 
-        # 标记黑色网格单元: 网格单元被某一黑色矩形(含容差)完全覆盖即为边框
-        black = [[False] * nx for _ in range(ny)]
-        for r in black_rects:
-            for j in range(ny):
-                y1, y2 = ys[j], ys[j + 1]
+    @property
+    def artifacts(self):
+        return self.content_stream.artifacts
 
-                # 清洗表格边框之间的不可见空隙
-                if not (r.y1 - MERGE_GAP <= y1 and y2 <= r.y2 + MERGE_GAP):
-                    continue
-                for i in range(nx):
-                    x1, x2 = xs[i], xs[i + 1]
-                    if r.x1 - MERGE_GAP <= x1 and x2 <= r.x2 + MERGE_GAP:
-                        black[j][i] = True
-        
-        # 并查集: 合并相邻(四连通)的黑色网格单元, 得到表格边框连通分量
-        parent = list(range(nx * ny))
+    @property
+    def unmarked_items(self):
+        return self.content_stream.unmarked_items
 
-        def find(a):
-            while parent[a] != a:
-                parent[a] = parent[parent[a]]
-                a = parent[a]
-            return a
-
-        def union(a, b):
-            ra, rb = find(a), find(b)
-            if ra != rb:
-                parent[rb] = ra
-
-        for j in range(ny):
-            for i in range(nx):
-                if not black[j][i]:
-                    continue
-                idx = j * nx + i
-                if i + 1 < nx and black[j][i + 1]:
-                    union(idx, idx + 1)
-                if j + 1 < ny and black[j + 1][i]:
-                    union(idx, idx + nx)
-
-        black_components: dict[int, list[tuple[int, int]]] = {}
-        for j in range(ny):
-            for i in range(nx):
-                if black[j][i]:
-                    black_components.setdefault(find(j * nx + i), []).append((i, j))
-
-        def extract_cells(component: list[tuple[int, int]]) -> dict:
-            """对一个黑色连通分量执行原有的白色区域提取逻辑"""
-            i_min = min(i for i, _ in component)
-            i_max = max(i for i, _ in component)
-            j_min = min(j for _, j in component)
-            j_max = max(j for _, j in component)
-            width = i_max - i_min + 1
-            height = j_max - j_min + 1
-            local_xs = xs[i_min:i_min + width + 1]
-            local_ys = ys[j_min:j_min + height + 1]
-
-            # 只保留当前表格边框的黑色网格单元
-            local_black = [[False] * width for _ in range(height)]
-            for i, j in component:
-                local_black[j - j_min][i - i_min] = True
-
-            def get_runs(values: list[bool]) -> list[tuple[int, int]]:
-                runs = []
-                start = None
-                for index, marked in enumerate(values):
-                    if marked and start is None:
-                        start = index
-                    if not marked and start is not None:
-                        runs.append((start, index - 1))
-                        start = None
-                if start is not None:
-                    runs.append((start, len(values) - 1))
-                return runs
-
-            def get_horizontal_boundaries() -> list[float]:
-                """从黑色网格行中识别横向表格线"""
-                boundaries = []
-                band = None
-                for j in range(height):
-                    is_line_row = any(
-                        local_xs[end + 1] - local_xs[start] >= LINE_MIN_SPAN
-                        for start, end in get_runs(local_black[j])
-                    )
-                    if is_line_row:
-                        if band is not None and j == band[-1] + 1:
-                            band.append(j)
-                        else:
-                            band = [j]
-                            boundaries.append(band)
-                    else:
-                        band = None
-                return [(local_ys[rows[0]] + local_ys[rows[-1] + 1]) / 2
-                        for rows in boundaries][::-1]
-
-            def get_vertical_boundaries() -> list[float]:
-                """从黑色网格列中识别纵向表格线"""
-                boundaries = []
-                band = None
-                for i in range(width):
-                    column = [local_black[j][i] for j in range(height)]
-                    is_line_column = any(
-                        local_ys[end + 1] - local_ys[start] >= LINE_MIN_SPAN
-                        for start, end in get_runs(column)
-                    )
-                    if is_line_column:
-                        if band is not None and i == band[-1] + 1:
-                            band.append(i)
-                        else:
-                            band = [i]
-                            boundaries.append(band)
-                    else:
-                        band = None
-                return [(local_xs[cols[0]] + local_xs[cols[-1] + 1]) / 2
-                        for cols in boundaries]
-
-            row_boundaries = get_horizontal_boundaries()
-            col_boundaries = get_vertical_boundaries()
-
-            def nearest_index(boundaries: list[float], value: float) -> int:
-                index = min(range(len(boundaries)), key=lambda k: abs(boundaries[k] - value))
-                if abs(boundaries[index] - value) > LINE_EDGE_TOLERANCE:
-                    raise ValueError(
-                        f"cell edge {value} is too far from any table line"
-                    )
-                return index
-
-            # 并查集: 合并当前表格内相邻(四连通)的白色网格单元
-            local_parent = list(range(width * height))
-
-            def local_find(a):
-                while local_parent[a] != a:
-                    local_parent[a] = local_parent[local_parent[a]]
-                    a = local_parent[a]
-                return a
-
-            def local_union(a, b):
-                ra, rb = local_find(a), local_find(b)
-                if ra != rb:
-                    local_parent[rb] = ra
-
-            for j in range(height):
-                for i in range(width):
-                    if local_black[j][i]:
-                        continue
-                    idx = j * width + i
-                    if i + 1 < width and not local_black[j][i + 1]:
-                        local_union(idx, idx + 1)
-                    if j + 1 < height and not local_black[j + 1][i]:
-                        local_union(idx, idx + width)
-
-            # 每个白色连通分量的包围盒即一个单元格
-            groups: dict[int, list[tuple[int, int]]] = {}
-            for j in range(height):
-                for i in range(width):
-                    if not local_black[j][i]:
-                        groups.setdefault(local_find(j * width + i), []).append((i, j))
-
-            cells: list[dict] = []
-            for members in groups.values():
-                li_min = min(i for i, _ in members)
-                li_max = max(i for i, _ in members)
-                lj_min = min(j for _, j in members)
-                lj_max = max(j for _, j in members)
-                x1, x2 = local_xs[li_min], local_xs[li_max + 1]
-                y1, y2 = local_ys[lj_min], local_ys[lj_max + 1]
-                if li_min == 0 or li_max == width - 1 or lj_min == 0 or lj_max == height - 1:
-                    continue
-                cell = Rect(x1, y1, x2 - x1, y2 - y1)
-
-                # 此处认为 row_start 和 col_start 的原点位于表格左上角
-                col_start = nearest_index(col_boundaries, cell.x1)
-                col_end = nearest_index(col_boundaries, cell.x2)
-                row_start = nearest_index(row_boundaries, cell.y2)
-                row_end = nearest_index(row_boundaries, cell.y1)
-                assert col_start < col_end and row_start < row_end
-                cells.append({
-                    "row_start": row_start,
-                    "col_start": col_start,
-                    "row_span": row_end - row_start,
-                    "col_span": col_end - col_start,
-                    "bbox": [cell.x1, cell.y1, cell.x2, cell.y2],
-                    "rect": cell,
-                })
-
-            # 按阅读顺序: 从上到下, 同一行内从左到右
-            cells.sort(key=lambda entry: (-entry["rect"].y1, entry["rect"].x1))
-            return {
-                "total_rows": len(row_boundaries) - 1,
-                "total_cols": len(col_boundaries) - 1,
-                "cells": cells,
-            }
-
-        tables = [extract_cells(members) for members in black_components.values()]
-        tables = [table for table in tables if table["cells"]]
-        # 按阅读顺序排列表格本身
-        tables.sort(key=lambda table: (
-            -min(cell["rect"].y1 for cell in table["cells"]),
-            min(cell["rect"].x1 for cell in table["cells"]),
-        ))
-
-        self._cells = tables
-        return tables
-
-    def get_tables(self) -> list[dict]:
-        """
-        将 marked_blocks 定位到 get_cells 得到的单元格中
-
-        定位优先级顺序:
-        1. clip 与某个单元格矩形相等或在单元格内部
-        2. 根据包含基线坐标 + 位于裁剪区域内部进行筛选, 能确定出唯一单元格
-        3. 无法定位时认为该 block 不在表格当中
-        """
-        if self._tables is not None:
-            return self._tables
-
-        self._cells = self.get_cells()
-
-        tables = []
-        for table in self._cells:
-            cells = []
-            for cell in table["cells"]:
-                cell_copy = dict(cell)
-                cell_copy["marked_blocks"] = []
-                cells.append(cell_copy)
-            cells.sort(key=lambda cell: (cell["row_start"], cell["col_start"]))
-            tables.append({
-                "total_rows": table["total_rows"],
-                "total_cols": table["total_cols"],
-                "cells": cells,
-            })
-
-        all_cells = [cell for table in tables for cell in table["cells"]]
-
-        def locate_block(block: MarkedContentBlock) -> dict | None:            
-            for cell in all_cells:
-                # 1. 若所有 TextItem 的裁剪区域与某个单元格一致或在该单元格内部, 
-                # 则认为所有 Textitem 属于该单元格
-                if all(item.clip in cell["rect"] for item in block.text_items):
-                    return cell
-                
-                # 2.若无法找到完全一致的单元格, 则根据
-                # 包含某一个TextItem的基线坐标 + 位于所有TextItem的裁剪区域内部进行筛选
-                if not all(cell["rect"] in item.clip for item in block.text_items):
-                    continue
-
-                if any((item.x, item.y) in cell["rect"] for item in block.text_items):
-                    return cell
-
-            return None
-
-        def block_reading_key(block: MarkedContentBlock):
-            if not block.text_items:
-                return (0.0, 0.0)
-            return (
-                -max(item.y for item in block.text_items),
-                min(item.x for item in block.text_items),
-            )
-
-        for block in self.content_parser.marked_blocks:
-            cell = locate_block(block)
-            if cell is not None:
-                cell["marked_blocks"].append(block)
-
-        for table in tables:
-            for cell in table["cells"]:
-                cell["marked_blocks"].sort(key=block_reading_key)
-
-        self._tables = tables
-        return tables
-
-        
 class ObjStm(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
@@ -1382,7 +1112,7 @@ class XRefObj(PDFObj):
         return result
 
 
-# ======================= PDF 文档类及页面类 =======================
+# ======================= 页面类、PDF文档类、表格提取类 =======================
 
 class Page:
     def __init__(self, page_index: int, 
@@ -1390,49 +1120,49 @@ class Page:
                  content_obj: ContentObj, 
                  decode_map: dict):
         self.page_index = page_index
-        self.page_obj = page_obj
-        self.content_obj = content_obj
+        self._page_obj = page_obj
+        self._content_obj = content_obj
         self.decode_map = decode_map
 
         self.raw_tables = None
         self.tables = None
 
-    def decode_text(self,block: MarkedContentBlock) -> str:
+    def decode_text(self,block: MarkedContentBlock | Artifact) -> str:
         text = ''.join(
             self.decode_map[text_item.font](text_item.text) for text_item in block.text_items
             )
         return text
 
-    def get_tables(self) -> list[dict]:
-        if self.tables is not None:
-            return self.tables
+    @cached_property
+    def content_stream(self):
+        return self._content_obj.content_stream
 
-        raw_tables = self.content_obj.get_tables()
-        tables = []
-        for raw_table in raw_tables:
-            table = {
-                'total_rows': raw_table['total_rows'],
-                'total_cols': raw_table['total_cols']
-            }
-            cells = [{
-                'row_start': raw_cell['row_start'],
-                'col_start': raw_cell['col_start'],
-                'row_span':  raw_cell['row_span'],
-                'col_span':  raw_cell['col_span'],
-                'bbox':      raw_cell['bbox'],
-                'text':      ''.join(
-                    self.decode_text(block) for block in raw_cell['marked_blocks']
-                )
-            } for raw_cell in raw_table['cells']]
+    @cached_property
+    def marked_blocks(self) -> list[MarkedContentBlock]:
+        """
+        标记内容块, 文字已经解码
+        """
+        pass
 
-            table['cells'] = cells
-            tables.append(table)
+    @cached_property
+    def unmarked_items(self) -> list[TextItem]:
+        """
+        不属于任何标记内容的文本, 文字已经解码
+        """
+        pass
 
-        self.tables = tables
-        return tables
+    @cached_property
+    def drawings(self):
+        pass
+
+    @cached_property
+    def artifacts(self) -> list[Artifact]:
+        """
+        Artifact构件, 文字已经解码
+        """
+        pass
             
-
-class PDFTableExtractor:
+class PDFDocument:
     def __init__(self, path_or_fp: str | bytes):
         """
         :param path_or_fp: pdf 文件路径或二进制 pdf 字节流
@@ -1445,22 +1175,18 @@ class PDFTableExtractor:
         else:
             raise ValueError("")
 
-
         self._parser = DictParser(self.data)
 
         self._xref = self._get_xref()
+        self._trailer_dict: dict
         self._xref_obj: XRefObj | None
 
         self._obj_map: dict[int, PDFObj | CMapObj | ObjStm | ContentObj] = {}
 
         self._catalog_obj: PDFObj = self._get_obj(self._trailer_dict[b'Root'], 'PDFObj')
-        self._metadata_obj: PDFObj = self._get_obj(self._trailer_dict[b'Info'], 'PDFObj')
+        self._page_root_obj: PDFObj = self._get_obj(self._catalog_obj.dict[b'Pages'],'PDFObj')
 
-        self.metadata = self._get_metadata()
-
-        self._pages_root: PDFObj = self._get_obj(self._catalog_obj.dict[b'Pages'],'PDFObj')
-
-        self.pages = self._get_pages()
+        self.page_list: dict[int, Page] = {}
 
     def _get_xref(self) -> dict[int, tuple[int, int, int]]:
         """
@@ -1564,24 +1290,16 @@ class PDFTableExtractor:
 
         return obj
 
-    def _get_metadata(self) -> dict:
-        meta_data = self._metadata_obj.dict
-        metadata = {}
 
-        for key, value in meta_data.items():
-            if value[:2] == b'\xfe\xff':
-                metadata[key.decode()] = value.decode('utf-16')
-            else:
-                metadata[key.decode()] = value.decode()
-        return metadata
-                
-    def _get_pages(self) -> list[Page]:
+    def get_pages(self, indices: int | Iterable[int] = None) -> list[Page]:
 
+        indices = [indices] if isinstance(indices,int) else indices
         page_list = []
 
-        for index, ref in enumerate(self._pages_root.dict[b'Kids']):
+        for index in indices:
 
-            page_obj: PDFObj = self._get_obj(ref,'PDFObj')
+            page_ref = self._page_root_obj.dict[index]
+            page_obj: PDFObj = self._get_obj(page_ref,'PDFObj')
 
             content_ref = page_obj.dict[b'Contents']
             content_obj: ContentObj = self._get_obj(content_ref, 'ContentObj')
@@ -1614,35 +1332,33 @@ class PDFTableExtractor:
 
         return page_list
 
+    @cached_property
+    def doc_info(self) -> dict:
+        self._doc_info_obj: PDFObj = self._get_obj(self._trailer_dict[b'Info'], 'PDFObj')
+        _raw_doc_info = self._doc_info_obj.dict
+        _doc_info = {}
 
-    @overload
-    def extract_table(self) -> dict[int, list[dict]]:
-        """提取所有页面的表格"""
+        for key, value in _raw_doc_info.items():
+            if value[:2] == b'\xfe\xff':
+                _doc_info[key.decode()] = value.decode('utf-16')
+            else:
+                _doc_info[key.decode()] = value.decode()
+        return _doc_info
+
+class PDFTableExtractor:
+    def __init__(self,path_or_fp: bytes | str):
+        self._pdf = PDFDocument(path_or_fp)
+        
+    
+    def get_cells(*args, **kwargs) -> dict:
+        """
+        根据识别策略要求, 识别对应的表格结构
+        """
         ...
 
-    @overload
-    def extract_table(self, index: int) -> list[dict]:
+    def locate_text():
         """
-        :param index: 页面索引(零索引)
-        """
-        ...
-
-    @overload
-    def extract_table(self, start: int, end: int) -> dict[int, list[dict]]:
-        """提取 [start:end] 页面索引的表格"""
-        ...
-
-    @overload
-    def extract_table(self, index_list: list[int]) -> dict[int, list[dict]]:
-        """
-        :param index_list: 待提取页面索引列表(零索引)
-        """
-        ...
-
-    @overload
-    def extract_table(self, index_range: range) -> dict[int, list[dict]]:
-        """
-        :param index_range: 索引 range 对象(零索引)
+        表格结构重建后, 将对应的文本定位到单元格中
         """
         ...
 
@@ -1664,36 +1380,11 @@ class PDFTableExtractor:
         }
         ```
         """
-        # 解析参数
-        if len(args) == 0:
-            index_list = range(len(self.pages))
-        elif len(args) == 1:
-            arg = args[0]
-            if isinstance(arg, int):
-                index = arg
-                if not (0 <= index < len(self.pages)):
-                    raise IndexError(f"Page index {index} out of range")
-                return self.pages[index].get_tables()
-            elif isinstance(arg, list):
-                if not all(isinstance(p, int) for p in arg):
-                    raise TypeError("List elements must be integers")
-                index_list = arg
-            elif isinstance(arg, range):
-                index_list = arg
-            else:
-                raise TypeError(f"Unsupported argument type: {type(arg)}")
-        elif len(args) == 2:
-            start, end = args
-            if not (isinstance(start, int) and isinstance(end, int)):
-                raise TypeError("start and end must be integers")
-            index_list = range(len(self.pages))[start:end]
-        else:
-            raise TypeError("Expected 0, 1, or 2 arguments")
+        ...
 
-        # 统一处理可迭代的 pages（列表或 range）
-        tables = {}
-        for i in index_list:
-            if not (0 <= i < len(self.pages)):
-                raise IndexError(f"Page index {i} out of range")
-            tables[i] = self.pages[i].get_tables()
-        return tables
+    def merge_table(self, start: int, end: int):
+        """
+        :param start_index: 起始页面
+        :param end_index: 结束页面
+        根据指定的起始和结束页面(切片语义为 [start:end] )尝试合并跨页截断的表格
+        """
