@@ -924,11 +924,13 @@ class TextItem:
 
         self.clip = clip      # 裁剪矩形
 
+        self.decoded_text = None  # 用于存储解码后的文本内容
+
     def __str__(self):
         return self.__repr__()
 
     def __repr__(self):
-        return f'TextItem(font={self.font}, base_line=({self.x},{self.y}), text={self.text}, source={self.source}, clip={self.clip})'
+        return f'TextItem(font={self.font}, base_line=({self.x},{self.y}), text={self.text}, source={self.source}, clip={self.clip}, decoded_text={self.decoded_text})'
 
 class MarkedContentBlock:
     """代表一个 /P <<...>> BDC...EMC 或 /Span <<...>> BDC...EMC 标记内容块"""
@@ -1023,10 +1025,6 @@ class ContentObj(PDFObj):
 
         self.content_parser.parse()
 
-        self._cells: list[dict] = None
-
-        self._tables: list[dict] = None
-
     @cached_property
     def content_parser(self):
         return ContentParser(self.decoded_stream)
@@ -1081,6 +1079,12 @@ class CMapObj(PDFObj):
     def cmap(self):
         return self.cmap_parser.get_cmap()
 
+    def decode(self, text: bytes) -> str:
+        return ''.join(
+            self.cmap[int(text[i:i+4], 16)]
+            for i in range(0, len(text), 4)
+        )
+
 class XRefObj(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
@@ -1122,45 +1126,53 @@ class Page:
         self.page_index = page_index
         self._page_obj = page_obj
         self._content_obj = content_obj
-        self.decode_map = decode_map
+        self._decode_map = decode_map
 
-        self.raw_tables = None
-        self.tables = None
+    def _decode(self, obj):
+        """
+        解码标记内容块/ Artifact 构件/无标记 TextItem 内的文本\n
+        注意此方法**原地修改**并返回引用\n
+        :param obj: 接收 TextItem, list[TextItem], MarkedContentBlock, list[MarkedContentBlock]
+        , Artifact, list[Artifact]
+        """
+        if isinstance(obj, TextItem):
+            obj.decoded_text = self._decode_map[obj.font](obj.text)
+        elif isinstance(obj, (MarkedContentBlock, Artifact)):
+            for text_item in obj.text_items:
+                self._decode(text_item)
+        elif isinstance(obj, list):
+            for item in obj:
+                self._decode(item)
 
-    def decode_text(self,block: MarkedContentBlock | Artifact) -> str:
-        text = ''.join(
-            self.decode_map[text_item.font](text_item.text) for text_item in block.text_items
-            )
-        return text
-
+        return obj
+    
     @cached_property
-    def content_stream(self):
-        return self._content_obj.content_stream
-
+    def drawings(self):
+        """
+        返回 Rect 类和 Line 类构成的列表
+        """
+        return self._content_obj.rects + self._content_obj.lines
+    
     @cached_property
     def marked_blocks(self) -> list[MarkedContentBlock]:
         """
         标记内容块, 文字已经解码
         """
-        pass
+        return self._decode(self._content_obj.marked_blocks)
 
     @cached_property
     def unmarked_items(self) -> list[TextItem]:
         """
         不属于任何标记内容的文本, 文字已经解码
         """
-        pass
-
-    @cached_property
-    def drawings(self):
-        pass
+        return self._decode(self._content_obj.unmarked_items)
 
     @cached_property
     def artifacts(self) -> list[Artifact]:
         """
         Artifact构件, 文字已经解码
         """
-        pass
+        return self._decode(self._content_obj.artifacts)
             
 class PDFDocument:
     def __init__(self, path_or_fp: str | bytes):
@@ -1294,11 +1306,15 @@ class PDFDocument:
     def get_pages(self, indices: int | Iterable[int] = None) -> list[Page]:
 
         indices = [indices] if isinstance(indices,int) else indices
-        page_list = []
+        result_list = []
 
         for index in indices:
 
-            page_ref = self._page_root_obj.dict[index]
+            if index in self.page_list.keys():
+                result_list.append(self.page_list[index])
+                continue
+
+            page_ref = self._page_root_obj.dict[b"Kids"][index]
             page_obj: PDFObj = self._get_obj(page_ref,'PDFObj')
 
             content_ref = page_obj.dict[b'Contents']
@@ -1315,22 +1331,18 @@ class PDFDocument:
 
                 if encoding == b"WinAnsiEncoding":
                     decode_callback = lambda text: text.decode('cp1252')
+
                 elif encoding == b"Identity-H":
                     cmap_ref: tuple[int,int,str] = font_obj.dict[b'ToUnicode']
-                    cmap_obj: CMapObj = self._get_obj(cmap_ref,'CMapObj')
-                    cmap_dict = cmap_obj.cmap
-                    def decode_callback(text: bytes, cmap=cmap_dict) -> str:
-                        # 每4个十六进制字符转为一个CID
-                        return ''.join(
-                            cmap[int(text[i:i+4], 16)]
-                            for i in range(0, len(text), 4)
-                        )
+                    cmap_obj: CMapObj | None = self._get_obj(cmap_ref,'CMapObj')
+                    decode_callback = lambda text, cmap_obj = cmap_obj : cmap_obj.decode(text)
 
                 decode_map[font_name] = decode_callback
 
-            page_list.append(Page(index, page_obj, content_obj, decode_map))
+            self.page_list[index] = Page(index, page_obj, content_obj, decode_map)
+            result_list.append(self.page_list[index])
 
-        return page_list
+        return result_list
 
     @cached_property
     def doc_info(self) -> dict:
