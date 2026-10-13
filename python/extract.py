@@ -1173,7 +1173,34 @@ class Page:
         Artifact构件, 文字已经解码
         """
         return self._decode(self._content_obj.artifacts)
-            
+
+class PageList:
+    def __init__(self, length: int, page_getter):
+        self._length = length
+        self._page_list = [None] * length
+        self._page_getter = page_getter
+
+    def __len__(self):
+        return self._length
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return [self[i] for i in range(*key.indices(self._length))]
+        if not isinstance(key, int):
+            raise TypeError("Page index must be an integer")
+        if key < 0:
+            key += self._length
+        if not 0 <= key < self._length:
+            raise IndexError("Index out of range")
+        if self._page_list[key] is None:
+            self._page_list[key] = self._page_getter(key)
+        return self._page_list[key]
+
+    def __iter__(self):
+        for i in range(self._length):
+            yield self[i]
+
+
 class PDFDocument:
     def __init__(self, path_or_fp: str | bytes):
         """
@@ -1198,7 +1225,8 @@ class PDFDocument:
         self._catalog_obj: PDFObj = self._get_obj(self._trailer_dict[b'Root'], 'PDFObj')
         self._page_root_obj: PDFObj = self._get_obj(self._catalog_obj.dict[b'Pages'],'PDFObj')
 
-        self.page_list: dict[int, Page] = {}
+        self.page_count = len(self._page_root_obj.dict[b'Kids'])
+        self.page_list: PageList = PageList(self.page_count, self._get_page)
 
     def _get_xref(self) -> dict[int, tuple[int, int, int]]:
         """
@@ -1302,47 +1330,34 @@ class PDFDocument:
 
         return obj
 
+    def _get_page(self, index: int) -> Page:
+        
+        page_ref = self._page_root_obj.dict[b'Kids'][index]
+        page_obj: PDFObj = self._get_obj(page_ref,'PDFObj')
 
-    def get_pages(self, indices: int | Iterable[int] = None) -> list[Page]:
+        content_ref = page_obj.dict[b'Contents']
+        content_obj: ContentObj = self._get_obj(content_ref, 'ContentObj')
 
-        indices = [indices] if isinstance(indices,int) else indices
-        result_list = []
+        font_refs: dict[bytes,tuple[int,int,str]] = page_obj.dict[b'Resources'][b'Font']
 
-        for index in indices:
+        decode_map: dict = {}  # font_name -> decode_callback, font_name为 bytes
+        for font_name, font_ref in font_refs.items():
+            font_obj: PDFObj = self._get_obj(font_ref, 'PDFObj')
+            encoding = font_obj.dict[b'Encoding']
+            assert encoding in (b'WinAnsiEncoding', b'Identity-H')
+            assert b'Differences' not in font_obj.dict.keys()
 
-            if index in self.page_list.keys():
-                result_list.append(self.page_list[index])
-                continue
+            if encoding == b"WinAnsiEncoding":
+                decode_callback = lambda text: text.decode('cp1252')
 
-            page_ref = self._page_root_obj.dict[b"Kids"][index]
-            page_obj: PDFObj = self._get_obj(page_ref,'PDFObj')
+            elif encoding == b"Identity-H":
+                cmap_ref: tuple[int,int,str] = font_obj.dict[b'ToUnicode']
+                cmap_obj: CMapObj | None = self._get_obj(cmap_ref,'CMapObj')
+                decode_callback = lambda text, cmap_obj = cmap_obj : cmap_obj.decode(text)
 
-            content_ref = page_obj.dict[b'Contents']
-            content_obj: ContentObj = self._get_obj(content_ref, 'ContentObj')
+            decode_map[font_name] = decode_callback
 
-            font_refs: dict[bytes,tuple[int,int,str]] = page_obj.dict[b'Resources'][b'Font']
-
-            decode_map: dict = {}  # font_name -> decode_callback, font_name为 bytes
-            for font_name, font_ref in font_refs.items():
-                font_obj: PDFObj = self._get_obj(font_ref, 'PDFObj')
-                encoding = font_obj.dict[b'Encoding']
-                assert encoding in (b'WinAnsiEncoding', b'Identity-H')
-                assert b'Differences' not in font_obj.dict.keys()
-
-                if encoding == b"WinAnsiEncoding":
-                    decode_callback = lambda text: text.decode('cp1252')
-
-                elif encoding == b"Identity-H":
-                    cmap_ref: tuple[int,int,str] = font_obj.dict[b'ToUnicode']
-                    cmap_obj: CMapObj | None = self._get_obj(cmap_ref,'CMapObj')
-                    decode_callback = lambda text, cmap_obj = cmap_obj : cmap_obj.decode(text)
-
-                decode_map[font_name] = decode_callback
-
-            self.page_list[index] = Page(index, page_obj, content_obj, decode_map)
-            result_list.append(self.page_list[index])
-
-        return result_list
+        return Page(index, page_obj, content_obj, decode_map)
 
     @cached_property
     def doc_info(self) -> dict:
