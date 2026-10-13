@@ -1016,8 +1016,16 @@ class PDFObj:
             raise ValueError(f"Unexpect keyword {keyword} in obj{self.id}")
         
     @cached_property
-    def decoded_stream(self):
-        return zlib.decompress(self.raw_stream)
+    def decompressed_stream(self):
+        """
+        当内容流为压缩内容流时(即/Filter/FlateDecode)时返回解压缩的内容流
+        其它情形(内容流未压缩, 无内容流)时返回 None
+        """
+        if not b'Filter' in self.dict.keys():
+            return None
+        assert self.dict[b'Filter'] == b'FlateDecode'
+        if self.raw_stream is not None:
+            return zlib.decompress(self.raw_stream)
 
 class ContentObj(PDFObj):
     def __init__(self, data, id = None):
@@ -1027,7 +1035,7 @@ class ContentObj(PDFObj):
 
     @cached_property
     def content_parser(self):
-        return ContentParser(self.decoded_stream)
+        return ContentParser(self.decompressed_stream)
 
     @cached_property
     def content_stream(self):
@@ -1061,7 +1069,7 @@ class ObjStm(PDFObj):
 
     @cached_property
     def objstm_parser(self):
-        return ObjStmParser(self.decoded_stream)
+        return ObjStmParser(self.decompressed_stream)
 
     def get_obj(self, id: int) -> PDFObj | None:
         return self.objstm_parser.parse_obj(id)
@@ -1073,7 +1081,7 @@ class CMapObj(PDFObj):
 
     @cached_property
     def cmap_parser(self):
-        return CMapParser(self.decoded_stream)
+        return CMapParser(self.decompressed_stream)
 
     @cached_property
     def cmap(self):
@@ -1101,16 +1109,16 @@ class XRefObj(PDFObj):
         1. 类型为 1 (普通对象), 第二位为(start,gen_number), 表示起始索引和生成号
         2. 类型为 2 (压缩对象), 第二位为(所在ObjStm对象编号, 索引)
         """
-        decoded_stream = self.decoded_stream
+        decompressed_stream = self.decompressed_stream
         width = sum(self.w)  # 存储映射 obj_id -> start_offset
         result = {} 
-        for i in range(0, len(decoded_stream), width):
-            obj_type = int.from_bytes(decoded_stream[i : i + self.w[0]])
+        for i in range(0, len(decompressed_stream), width):
+            obj_type = int.from_bytes(decompressed_stream[i : i + self.w[0]])
             if obj_type == 0:
                 continue
             elif obj_type in (1, 2):
-                num2 = int.from_bytes(decoded_stream[i + self.w[0] : i + self.w[0] + self.w[1]])
-                num3 = int.from_bytes(decoded_stream[i + self.w[0] + self.w[1] : i + width])
+                num2 = int.from_bytes(decompressed_stream[i + self.w[0] : i + self.w[0] + self.w[1]])
+                num3 = int.from_bytes(decompressed_stream[i + self.w[0] + self.w[1] : i + width])
                 result[i//width] = (obj_type, num2, num3)
         
         return result
