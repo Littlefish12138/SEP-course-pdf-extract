@@ -1361,7 +1361,7 @@ class PDFDocument:
             elif encoding == b"Identity-H":
                 cmap_ref: tuple[int,int,str] = font_obj.dict[b'ToUnicode']
                 cmap_obj: CMapObj | None = self._get_obj(cmap_ref,'CMapObj')
-                decode_callback = lambda text, cmap_obj = cmap_obj : cmap_obj.decode(text)
+                decode_callback = cmap_obj.decode
 
             decode_map[font_name] = decode_callback
 
