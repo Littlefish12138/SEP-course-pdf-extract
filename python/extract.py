@@ -1031,8 +1031,6 @@ class ContentObj(PDFObj):
     def __init__(self, data, id = None):
         super().__init__(data, id)
 
-        self.content_parser.parse()
-
     @cached_property
     def content_parser(self):
         return ContentParser(self.decompressed_stream)
