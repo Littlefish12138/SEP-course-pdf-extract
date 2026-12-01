@@ -169,7 +169,7 @@ class DictParser(BaseParser):
             self.pos += 1
 
         # 根据规则判断返回形式
-        def is_number(v): return isinstance(v, float)
+        def is_number(v): return isinstance(v, (int, float))
         def is_ref(v): return isinstance(v, tuple) and len(v) == 3 and v[2] == 'R'
 
         if len(elements) == 1 and is_number(elements[0]):
@@ -1008,21 +1008,31 @@ class PDFObj:
         if keyword == b'endobj':
             return
         elif keyword == b'stream':
-            self.parser.skip_whitespace()
+            if b'Filter' in self.dict.keys():
+                self.parser.skip_whitespace()
             start = self.parser.pos
             length = self.dict[b'Length']
+
+            self.parser.pos = start + length
+            self.parser.skip_whitespace()
+            keyword_end = self.parser.read_name()
+            assert keyword_end == b'endstream'
+
             return self.data[start:start+length]
         else:
             raise ValueError(f"Unexpect keyword {keyword} in obj{self.id}")
         
     @cached_property
-    def decompressed_stream(self):
+    def stream(self):
         """
-        当内容流为压缩内容流时(即/Filter/FlateDecode)时返回解压缩的内容流
-        其它情形(内容流未压缩, 无内容流)时返回 None
+        当内容流为压缩内容流时(即/Filter/FlateDecode)时返回解压缩的内容流\n
+        当内容流为非压缩内容流时直接返回其本身\n
+        其它情形(无内容流)时返回 None
         """
-        if not b'Filter' in self.dict.keys():
+        if self.raw_stream is None:
             return None
+        if not b'Filter' in self.dict.keys():
+            return self.raw_stream
         assert self.dict[b'Filter'] == b'FlateDecode'
         if self.raw_stream is not None:
             return zlib.decompress(self.raw_stream)
@@ -1033,7 +1043,7 @@ class ContentObj(PDFObj):
 
     @cached_property
     def content_parser(self):
-        return ContentParser(self.decompressed_stream)
+        return ContentParser(self.stream)
 
     @cached_property
     def content_stream(self):
@@ -1067,7 +1077,7 @@ class ObjStm(PDFObj):
 
     @cached_property
     def objstm_parser(self):
-        return ObjStmParser(self.decompressed_stream)
+        return ObjStmParser(self.stream)
 
     def get_obj(self, id: int) -> PDFObj | None:
         return self.objstm_parser.parse_obj(id)
@@ -1079,7 +1089,7 @@ class CMapObj(PDFObj):
 
     @cached_property
     def cmap_parser(self):
-        return CMapParser(self.decompressed_stream)
+        return CMapParser(self.stream)
 
     @cached_property
     def cmap(self):
@@ -1107,7 +1117,7 @@ class XRefObj(PDFObj):
         1. 类型为 1 (普通对象), 第二位为(start,gen_number), 表示起始索引和生成号
         2. 类型为 2 (压缩对象), 第二位为(所在ObjStm对象编号, 索引)
         """
-        decompressed_stream = self.decompressed_stream
+        decompressed_stream = self.stream
         width = sum(self.w)  # 存储映射 obj_id -> start_offset
         result = {} 
         for i in range(0, len(decompressed_stream), width):
