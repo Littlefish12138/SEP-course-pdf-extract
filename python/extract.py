@@ -1341,7 +1341,11 @@ class PDFDocument:
                 obj = ContentObj(self.data[start:end])
             else:
                 raise ValueError(f'Unsupported obj type {type}')
-            self._obj_map[obj.id] = obj
+            
+            if obj.id != obj_id:
+                raise ValueError(f"Object ID mismatch: expected {obj_id}, got {obj.id}")
+            
+            self._obj_map[obj_id] = obj
 
         elif self._xref[obj_id][0] == 2:
             parent_id = self._xref[obj_id][1]
