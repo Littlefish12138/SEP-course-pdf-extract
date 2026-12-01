@@ -458,7 +458,7 @@ class ContentParser(DictParser):
         self._gs_stack: list[_Scope] = []
         self._mc_stack: list[_Scope] = []
         self._clip: Rect | None = None
-        self._line_width = None
+        self._line_width = 1.0
         self._cap_style = 0
         self._join_style = 0
         self._fill_color = None
