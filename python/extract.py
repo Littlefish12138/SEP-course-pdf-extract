@@ -1,7 +1,7 @@
 from __future__ import annotations
 import zlib
 from copy import copy
-from typing import overload, Iterable
+from typing import overload, Callable, Iterator, Iterable
 from functools import cached_property
 from dataclasses import dataclass
 
@@ -1180,14 +1180,19 @@ class Page:
         """
         return self._decode(self._content_obj.artifacts)
 
-class PageList:
-    def __init__(self, length: int, page_getter):
+class PageList[T]:
+    def __init__(self, length: int, page_getter: Callable[[int], T]):
         self._length = length
         self._page_list = [None] * length
         self._page_getter = page_getter
 
     def __len__(self):
         return self._length
+
+    @overload
+    def __getitem__(self, key: int) -> T: ...
+    @overload
+    def __getitem__(self, key: slice) -> list[T]: ...
 
     def __getitem__(self, key):
         if isinstance(key, slice):
@@ -1202,7 +1207,7 @@ class PageList:
             self._page_list[key] = self._page_getter(key)
         return self._page_list[key]
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[T]:
         for i in range(self._length):
             yield self[i]
 
@@ -1232,7 +1237,7 @@ class PDFDocument:
         self._page_root_obj: PDFObj = self._get_obj(self._catalog_obj.dict[b'Pages'],'PDFObj')
 
         self.page_count = len(self._page_root_obj.dict[b'Kids'])
-        self.page_list: PageList = PageList(self.page_count, self._get_page)
+        self.page_list: PageList[Page] = PageList(self.page_count, self._get_page)
 
     def _get_xref(self) -> dict[int, tuple[int, int, int]]:
         """
