@@ -968,14 +968,25 @@ class ContentStream:
 # =======================  pdf 对象类  =======================
 
 class PDFObj:
-    def __init__(self, data: bytes, id: int = None):
+    def __init__(self, data: bytes, id: int = None, offset: int = 0):
+        """
+        :param offset: obj 在 data 中的起始偏移量
+        """
         self.data = data
         self.parser = DictParser(data)
+        self.parser.pos = offset
+
         self.id = id if id is not None else self._get_id()
         self.dict = self._get_dict()
-
         self.raw_stream = self._get_raw_stream()
-        
+
+        if self.raw_stream is not None:
+            self.parser.skip_whitespace()
+            keyword = self.parser.read_name()
+            assert keyword == b'endobj'
+
+        end = self.parser.pos
+        self.data = self.data[offset:end]
 
     def _get_id(self) -> int:
         self.parser.skip_whitespace()
@@ -997,7 +1008,7 @@ class PDFObj:
 
     def _get_raw_stream(self) -> bytes | None:
         """
-        获取未解压的 stream
+        根据/Length, 获取 beginstream 至 endstream 内的压缩或者未压缩的内容流
         """
         self.parser.skip_whitespace()
         if self.parser.pos >= len(self.data)-1:
@@ -1038,8 +1049,8 @@ class PDFObj:
             return zlib.decompress(self.raw_stream)
 
 class ContentObj(PDFObj):
-    def __init__(self, data, id = None):
-        super().__init__(data, id)
+    def __init__(self, data, id = None, offset: int = 0):
+        super().__init__(data, id, offset)
 
     @cached_property
     def content_parser(self):
@@ -1070,8 +1081,8 @@ class ContentObj(PDFObj):
         return self.content_stream.unmarked_items
 
 class ObjStm(PDFObj):
-    def __init__(self, data, id = None):
-        super().__init__(data, id)
+    def __init__(self, data, id = None, offset: int = 0):
+        super().__init__(data, id, offset)
         assert self.raw_stream is not None
         assert self.dict[b'Type'] == b'ObjStm'
 
@@ -1083,8 +1094,8 @@ class ObjStm(PDFObj):
         return self.objstm_parser.parse_obj(id)
 
 class CMapObj(PDFObj):
-    def __init__(self, data, id = None):
-        super().__init__(data, id)
+    def __init__(self, data, id = None, offset: int = 0):
+        super().__init__(data, id, offset)
         assert self.raw_stream is not None
 
     @cached_property
@@ -1102,8 +1113,8 @@ class CMapObj(PDFObj):
         )
 
 class XRefObj(PDFObj):
-    def __init__(self, data, id = None):
-        super().__init__(data, id)
+    def __init__(self, data, id = None, offset: int = 0):
+        super().__init__(data, id, offset)
         assert self.raw_stream is not None
         assert self.dict[b'Type'] == b'XRef'
 
@@ -1233,7 +1244,7 @@ class PDFDocument:
         elif isinstance(path_or_fp, bytes):
             self.data = path_or_fp
         else:
-            raise ValueError("")
+            raise TypeError("path_or_fp  must be str (file path) or bytes (pdf byte data)")
 
         self._parser = DictParser(self.data)
 
@@ -1329,16 +1340,15 @@ class PDFDocument:
 
         if self._xref[obj_id][0] == 1:
             start = self._xref[obj_id][1]
-            end = self.data.find(b'endobj',start) + 6
 
             if type == 'PDFObj':
-                obj = PDFObj(self.data[start:end])
+                obj = PDFObj(self.data, offset=start)
             elif type == 'CMapObj':
-                obj = CMapObj(self.data[start:end])
+                obj = CMapObj(self.data, offset=start)
             elif type == 'ObjStm':
-                obj = ObjStm(self.data[start:end])
+                obj = ObjStm(self.data, offset=start)
             elif type == 'ContentObj':
-                obj = ContentObj(self.data[start:end])
+                obj = ContentObj(self.data, offset=start)
             else:
                 raise ValueError(f'Unsupported obj type {type}')
             
@@ -1351,7 +1361,7 @@ class PDFDocument:
             parent_id = self._xref[obj_id][1]
             parent_obj: ObjStm = self._get_obj(parent_id, 'ObjStm')
             obj = parent_obj.get_obj(obj_id)
-            self._obj_map[obj.id] = obj
+            self._obj_map[obj_id] = obj
 
         return obj
 
