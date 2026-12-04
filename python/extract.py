@@ -1262,72 +1262,92 @@ class PDFDocument:
 
     def _get_xref(self) -> dict[int, tuple[int, int, int]]:
         """
-        解析 startxref 指向的 xref 交叉引用表,
-        
-        过程中设置 self._trailer_dict 为 pdf 的 trailer 字典；
-        self._xref_obj: 混合式 Xref (entry_count==0) 时为解析 /XRefStm 压缩流的 XRefObj,
-        传统未压缩表时为 None。
+        解析完整的交叉引用链: 从最后一个 startxref 开始, 沿 /Prev 逐层向前,
+        合并每一层的传统 xref 表(可含多个子节)与 /XRefStm 交叉引用流, 最新优先。
+
+        过程中设置:
+          self._trailer_dict: 最新一层 trailer(含 /Root /Info)
+          self._xref_obj:     最新一层出现的 /XRefStm 流, 若无则为 None
         """
         self._xref_obj = None
+        self._trailer_dict = None
+
+        # 定位最后一个 startxref
         pos = self.data.rfind(b'startxref')
         assert pos != -1
         self._parser.pos = pos
         self._parser.read_name()
         self._parser.skip_whitespace()
+        pos = self._parser.read_number()
 
-        startxref = self._parser.read_number()
-        self._parser.pos = startxref
+        merged: dict[int, tuple[int, int, int]] = {}
 
-        keyword1 = self._parser.read_name()
-        assert keyword1 == b'xref'
-        self._parser.skip_whitespace()
-
-        start_obj_id = self._parser.read_number()
-        self._parser.skip_whitespace()
-        entry_count = self._parser.read_number()
-        self._parser.skip_whitespace()
-
-        # 条目数为 0: 混合式 Xref, 实际条目位于 trailer 的 /XRefStm 指向的压缩流
-        if entry_count == 0:
-            keyword2 = self._parser.read_name()
+        while True:
+            # ---- 解析位于 pos 处的传统 xref 表 ----
+            self._parser.pos = pos
             self._parser.skip_whitespace()
-            assert keyword2 == b'trailer'
+            keyword = self._parser.read_name()
+            if keyword != b'xref':
+                raise ValueError('expected b\'xref\' at offset %d, got %r' % (pos, keyword))
 
+            classic: dict[int, tuple[int, int, int]] = {}
+            # 循环读取 xref 后的若干子节, 直到遇到 trailer
+            while True:
+                self._parser.skip_whitespace()
+                saved = self._parser.pos
+                token = self._parser.read_name()
+                if token == b'trailer':
+                    break
+                # 不是 trailer, 回退, 按子节头解析: 起始对象号 + 条目数
+                self._parser.pos = saved
+                start_obj_id = self._parser.read_number()
+                self._parser.skip_whitespace()
+                entry_count = self._parser.read_number()
+                self._parser.skip_whitespace()
+
+                for i in range(entry_count):
+                    self._parser.skip_whitespace()
+                    offset = self._parser.read_number()
+                    self._parser.skip_whitespace()
+                    gen_number = self._parser.read_number()
+                    self._parser.skip_whitespace()
+                    entry_type = self._parser.read_name()
+                    if entry_type == b'n':
+                        classic[start_obj_id + i] = (1, offset, gen_number)
+                    elif entry_type == b'f':
+                        # f: 空闲条目, 与压缩流中的 type 0 一样直接忽略
+                        pass
+                    else:
+                        raise ValueError(f'unsupported xref entry type: {entry_type!r}')
+
+            # 此时游标在 'trailer' 后
+            self._parser.skip_whitespace()
             trailer_dict = self._parser.parse_dict()
-            self._trailer_dict = trailer_dict
 
-            start = trailer_dict[b'XRefStm']
-            end = self.data.find(b'endobj', start) + 6
-            self._xref_obj = XRefObj(self.data[start:end])
+            # ---- 本层条目 = 传统表 与 /XRefStm 流(若有) 之并 ----
+            entries: dict[int, tuple[int, int, int]] = {}
+            if b'XRefStm' in trailer_dict:
+                stream = XRefObj(self.data, offset=trailer_dict[b'XRefStm'])
+                if self._xref_obj is None:
+                    self._xref_obj = stream
+                entries.update(stream.xref)
+            entries.update(classic)   # 根据 pdf 规范, 传统表和 /XRefStm 流两者互补; 在重叠的情况下, 以传统表为准
 
-            return self._xref_obj.xref
+            # ---- 并入总表: 最新优先(已存在则不覆盖) ----
+            for obj_id, entry in entries.items():
+                if obj_id not in merged:
+                    merged[obj_id] = entry
 
-        # 条目数大于 0: 传统未压缩 xref 表, 从 start_obj_id 起共 entry_count 条条目
-        xref = {}
-        for i in range(entry_count):
-            self._parser.skip_whitespace()
-            offset = self._parser.read_number()
-            self._parser.skip_whitespace()
-            gen_number = self._parser.read_number()
-            self._parser.skip_whitespace()
-            entry_type = self._parser.read_name()
-            if entry_type == b'n':
-                xref[start_obj_id + i] = (1, offset, gen_number)
-            elif entry_type == b'f':
-                # f: 空闲条目, 与压缩流中的 type 0 一样直接忽略
-                pass
-            else:
-                raise ValueError('unsupported xref entry type: %r' % entry_type)
+            # ---- 仅记录最新一层 trailer ----
+            if self._trailer_dict is None:
+                self._trailer_dict = trailer_dict
 
-        self._parser.skip_whitespace()
-        keyword2 = self._parser.read_name()
-        self._parser.skip_whitespace()
-        assert keyword2 == b'trailer'
+            # ---- 沿 /Prev 继续, 否则结束 ----
+            if b'Prev' not in trailer_dict:
+                break
+            pos = trailer_dict[b'Prev']
 
-        trailer_dict = self._parser.parse_dict()
-        self._trailer_dict = trailer_dict
-
-        return xref
+        return merged
 
     def _get_obj(self, id_or_ref: int | tuple[int, int, str], type: str) -> PDFObj | CMapObj | ObjStm | ContentObj:
         if isinstance(id_or_ref, int):
