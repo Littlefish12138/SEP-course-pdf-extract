@@ -376,7 +376,7 @@ class CMapParser(DictParser):
         assert w == b'endbfrange'
 
     def get_cmap(self) -> dict[int, str]:
-        """返回 CMap 映射表, int->int 字典，结果会被缓存"""
+        """返回 CMap 映射表, int->str 字典，结果会被缓存"""
         if self._cmap is not None:
             return copy(self._cmap)
 
