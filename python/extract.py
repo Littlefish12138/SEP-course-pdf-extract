@@ -19,9 +19,22 @@ class BaseParser:
         self.data = data
         self.pos = 0
 
+    def skip_eol(self):
+        """
+        跳过游标后恰一个行结束符: \\r\\n / \\r / \\n  
+        对非法行结束符 LF CR 报错
+        """
+        if self.data[self.pos:self.pos + 2] == b'\n\r':
+            raise ValueError(rf"Illegal EOL \n\r found")
+        elif self.data[self.pos:self.pos + 2] == b'\r\n':
+            self.pos += 2          # CRLF 
+            return
+        if self.data[self.pos] in b'\n\r':
+            self.pos += 1          # 单独的 CR 或 LF
+
     def skip_whitespace(self):
         """跳过空白字符"""
-        while self.pos < len(self.data) and self.data[self.pos] in b' \t\n\r\f':
+        while self.pos < len(self.data) and self.data[self.pos] in b'\x00 \t\n\r\f':
             self.pos += 1
 
     def _to_number(self, b: bytes):
@@ -1019,8 +1032,8 @@ class PDFObj:
         if keyword == b'endobj':
             return
         elif keyword == b'stream':
-            self.parser.skip_whitespace()
-            
+            self.parser.skip_eol()
+
             start = self.parser.pos
             length = self.dict[b'Length']
 
