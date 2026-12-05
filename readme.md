@@ -4,8 +4,8 @@
 
 特点：
 
-- Python: 零第三方依赖，只用 Python 标准库，需要 Python 3.9+
-- Javascript: 同时提供 JavaScript 迁移版（`js/extract.js`，Node.js 与浏览器通用）
+- Python: 零第三方依赖，只用 Python 标准库，需要 Python 3.12+
+- Javascript: 同时提供 JavaScript 迁移版（`js/extract.js`，Node.js 与浏览器通用，ES2020+）
 - HTML: 提供单文件 HTML 版（`html/index.html`）
 - 输出 `row_start` / `col_start` / `row_span` / `col_span`，可以据此直接还原合并单元格
 - 在 12 份课程表 PDF 样本上，完整提取平均约 1.3 秒（JS 版约 0.1 秒）
