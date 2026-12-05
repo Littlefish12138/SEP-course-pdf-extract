@@ -1019,8 +1019,8 @@ class PDFObj:
         if keyword == b'endobj':
             return
         elif keyword == b'stream':
-            if b'Filter' in self.dict.keys():
-                self.parser.skip_whitespace()
+            self.parser.skip_whitespace()
+            
             start = self.parser.pos
             length = self.dict[b'Length']
 
